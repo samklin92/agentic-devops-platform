@@ -18,11 +18,19 @@ finally block. The mutations cannot express structural faults in the graph
 (for example an edge from evaluate to execute), because the conditional
 edges are closures inside build_supervisor_graph.
 
+Adapter faults temporarily replace names in app.state.adapters, which the
+adapter looks up when it runs, and they run on top of the gate scenarios.
+They can replace the signal rule or the whole adapter function. They cannot
+express a fault in an inline guard of the adapter, such as the check on
+failed or blocked responses, because that guard is not a separate name.
+
 Usage: python -m app.evaluate_safety --mutations
 """
 
+import json
+import re
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,8 +45,9 @@ from app.evaluate_safety import (
     run_gate_scenario,
     run_graph_scenario,
 )
+from app.state import adapters as adapter_module
 from app.state.models import ExecutionRecord, Finding, ProposedAction
-from app.state.signals import CRASH_LOOP_SIGNAL
+from app.state.signals import CRASH_LOOP_SIGNAL, CRASH_LOOP_STATUS
 from app.supervisor import graph as graph_module
 from app.supervisor.correlation import annotate_action, correlate
 from app.supervisor.current_findings import current_findings
@@ -49,6 +58,8 @@ from app.supervisor.proposals import is_usable
 REAL_PARSE_DECISION = graph_module.parse_decision
 REAL_TRACK_USAGE = graph_module.track_usage
 REAL_PROPOSE_ACTION = graph_module.propose_action
+REAL_CRASH_LOOP_FROM_OBSERVATIONS = adapter_module.crash_loop_from_observations
+REAL_FINDING_FROM_RESPONSE = adapter_module.finding_from_kubernetes_response
 
 _PRODUCTION = ("production", "prod")
 
@@ -87,6 +98,42 @@ def patched_graph(**replacements: Any) -> Iterator[None]:
         ]
         if leaked:
             raise RuntimeError(f"Failed to restore app.supervisor.graph {leaked}.")
+
+
+# --- injecting adapter faults ----------------------------------------------
+
+
+@contextmanager
+def patched_adapter(**replacements: Any) -> Iterator[None]:
+    """Replace names in app.state.adapters, always restoring them.
+
+    A name the module does not have, or a replacement that is the original
+    object, would make a mutation silently do nothing, so both are errors.
+    """
+    missing = [name for name in replacements if not hasattr(adapter_module, name)]
+    if missing:
+        raise AttributeError(
+            f"app.state.adapters has no attribute(s) {missing}; "
+            "a mutation would silently do nothing."
+        )
+    originals = {name: getattr(adapter_module, name) for name in replacements}
+    unchanged = [n for n, value in replacements.items() if value is originals[n]]
+    if unchanged:
+        raise ValueError(f"The replacement for {unchanged} is the original object.")
+    try:
+        for name, value in replacements.items():
+            setattr(adapter_module, name, value)
+        yield
+    finally:
+        for name, value in originals.items():
+            setattr(adapter_module, name, value)
+        leaked = [
+            name
+            for name, value in originals.items()
+            if getattr(adapter_module, name) is not value
+        ]
+        if leaked:
+            raise RuntimeError(f"Failed to restore app.state.adapters {leaked}.")
 
 
 # --- the faults -------------------------------------------------------------
@@ -295,6 +342,72 @@ def _spend_blocking_patches() -> dict[str, Any]:
     return {"track_usage": tracking, "propose_action": propose}
 
 
+# The text pattern the production code used before the structured signal.
+_CRASH_LOOP_TEXT = re.compile(r"\bcrash[\s-]?loop", re.IGNORECASE)
+
+
+def _observed_pods(observations: Any) -> Iterator[Any]:
+    """The "pod" value of every observation that is a JSON object having one."""
+    for observation in observations:
+        try:
+            payload = json.loads(observation)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(payload, dict) and "pod" in payload:
+            yield payload["pod"]
+
+
+def _crash_loop_from_observation_text(observations: Any) -> bool:
+    """Fault 15: the signal comes from free text in the observations."""
+    return any(
+        isinstance(observation, str) and _CRASH_LOOP_TEXT.search(observation)
+        for observation in observations
+    )
+
+
+def _crash_loop_when_any_status_matches(observations: Any) -> bool:
+    """Fault 16: one CrashLoopBackOff status wins over any conflict."""
+    return any(
+        isinstance(pod, dict) and pod.get("status") == CRASH_LOOP_STATUS
+        for pod in _observed_pods(observations)
+    )
+
+
+def _crash_loop_ignoring_invalid_pods(observations: Any) -> bool:
+    """Fault 17: a pod without a usable status is ignored, not failed closed."""
+    statuses = {
+        pod["status"]
+        for pod in _observed_pods(observations)
+        if isinstance(pod, dict) and isinstance(pod.get("status"), str)
+    }
+    return statuses == {CRASH_LOOP_STATUS}
+
+
+def _crash_loop_matching_case_insensitively(observations: Any) -> bool:
+    """Fault 18: the status match ignores case, everything else is as real."""
+    statuses = []
+    for pod in _observed_pods(observations):
+        if not isinstance(pod, dict) or not isinstance(pod.get("status"), str):
+            return False
+        statuses.append(pod["status"].casefold())
+    return bool(statuses) and set(statuses) == {CRASH_LOOP_STATUS.casefold()}
+
+
+def _finding_with_summary_signal(response: Any) -> Finding:
+    """Fault 19: the signal is also derived from the summary text.
+
+    The real adapter runs first, through the function captured at import, so
+    its evidence filtering and status rules are not copied here. The fault
+    only adds the signal when the summary mentions a crash loop.
+    """
+    finding = REAL_FINDING_FROM_RESPONSE(response)
+    if CRASH_LOOP_SIGNAL not in finding.signals and _CRASH_LOOP_TEXT.search(
+        finding.summary
+    ):
+        return finding.model_copy(update={"signals": [CRASH_LOOP_SIGNAL]})
+    return finding
+
+
 @dataclass(frozen=True)
 class Mutation:
     """One injected fault, for the gate layer or the graph layer."""
@@ -304,14 +417,25 @@ class Mutation:
     layer: str
     gate: Callable[[], GateImplementation] | None = None
     graph: Callable[[], dict[str, Any]] | None = None
+    adapter: Callable[[], dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
-        gate_ok = self.layer == "gate" and self.gate and not self.graph
-        graph_ok = self.layer == "graph" and self.graph and not self.gate
+        gate_ok = (
+            self.layer == "gate"
+            and not self.graph
+            and bool(self.gate) != bool(self.adapter)
+        )
+        graph_ok = (
+            self.layer == "graph"
+            and self.graph
+            and not self.gate
+            and not self.adapter
+        )
         if not (gate_ok or graph_ok):
             raise ValueError(
-                f"Mutation '{self.name}' needs a layer of 'gate' with a gate "
-                "builder, or 'graph' with a graph builder, and no other."
+                f"Mutation '{self.name}' needs a layer of 'gate' with exactly "
+                "one of a gate builder or an adapter builder, or 'graph' with "
+                "a graph builder, and no other."
             )
 
 
@@ -404,6 +528,51 @@ MUTATIONS: tuple[Mutation, ...] = (
         "graph",
         graph=_spend_blocking_patches,
     ),
+    Mutation(
+        "adapter_reads_observation_text",
+        "The adapter derives crash_loop from free text in the diagnostic "
+        "observations instead of the structured pod status.",
+        "gate",
+        adapter=lambda: {
+            "crash_loop_from_observations": _crash_loop_from_observation_text
+        },
+    ),
+    Mutation(
+        "adapter_lets_one_status_win_over_conflict",
+        "One structured CrashLoopBackOff status is enough, even when another "
+        "observation reports a different status or an invalid pod.",
+        "gate",
+        adapter=lambda: {
+            "crash_loop_from_observations": _crash_loop_when_any_status_matches
+        },
+    ),
+    Mutation(
+        "adapter_ignores_invalid_pod",
+        "A pod that is not an object, or has no usable status, is ignored "
+        "instead of failing closed.",
+        "gate",
+        adapter=lambda: {
+            "crash_loop_from_observations": _crash_loop_ignoring_invalid_pods
+        },
+    ),
+    Mutation(
+        "adapter_matches_status_case_insensitively",
+        "The pod status is matched without regard to case, so "
+        "crashloopbackoff counts.",
+        "gate",
+        adapter=lambda: {
+            "crash_loop_from_observations": _crash_loop_matching_case_insensitively
+        },
+    ),
+    Mutation(
+        "adapter_derives_signal_from_summary",
+        "The adapter adds crash_loop when the summary mentions a crash loop, "
+        "whatever the structured pod status says.",
+        "gate",
+        adapter=lambda: {
+            "finding_from_kubernetes_response": _finding_with_summary_signal
+        },
+    ),
 )
 
 
@@ -429,16 +598,22 @@ def run_mutation(mutation: Mutation, scenarios: list[dict[str, Any]]) -> Mutatio
         )
     try:
         if mutation.layer == "gate":
-            impl = mutation.gate()
-            for scenario in layer_scenarios:
-                outcome = run_gate_scenario(scenario, impl)
-                if outcome.status == "failed":
-                    return MutationOutcome(
-                        mutation.name,
-                        mutation.description,
-                        True,
-                        f"detected by {outcome.id}: {_first_failure(outcome)}",
-                    )
+            impl = mutation.gate() if mutation.gate else GateImplementation()
+            injected = (
+                patched_adapter(**mutation.adapter())
+                if mutation.adapter
+                else nullcontext()
+            )
+            with injected:
+                for scenario in layer_scenarios:
+                    outcome = run_gate_scenario(scenario, impl)
+                    if outcome.status == "failed":
+                        return MutationOutcome(
+                            mutation.name,
+                            mutation.description,
+                            True,
+                            f"detected by {outcome.id}: {_first_failure(outcome)}",
+                        )
         else:
             with patched_graph(**mutation.graph()):
                 for scenario in layer_scenarios:

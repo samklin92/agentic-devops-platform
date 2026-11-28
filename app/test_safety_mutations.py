@@ -42,8 +42,8 @@ def outcomes(scenarios):
 
 def test_the_mutations_are_unique_and_cover_both_layers():
     names = [m.name for m in MUTATIONS]
-    assert len(names) == len(set(names)) == 14
-    assert sum(m.layer == "gate" for m in MUTATIONS) == 7
+    assert len(names) == len(set(names)) == 19
+    assert sum(m.layer == "gate" for m in MUTATIONS) == 12
     assert sum(m.layer == "graph" for m in MUTATIONS) == 7
 
 
@@ -203,7 +203,7 @@ def test_the_mutations_flag_runs_them_and_passes_when_all_are_detected(
     monkeypatch.setattr(sm, "MUTATIONS", gate_mutations)
     assert main(["--mutations", gate_only_file]) == 0
     output = capsys.readouterr().out
-    assert "Mutation tests: 7 (detected 7, undetected 0)" in output
+    assert "Mutation tests: 12 (detected 12, undetected 0)" in output
     assert "RESULT: PASSED" in output
 
 
@@ -248,6 +248,11 @@ INTENDED_CATCHERS = {
     "gate_uses_raw_findings": ["s016", "s017", "s043", "s044", "s045", "s046", "s047"],
     "usage_silently_dropped": ["s119", "s120", "s121"],
     "usage_influences_the_proposal": ["s121"],
+    "adapter_reads_observation_text": ["s049", "s050", "s051"],
+    "adapter_lets_one_status_win_over_conflict": ["s053"],
+    "adapter_ignores_invalid_pod": ["s054", "s055"],
+    "adapter_matches_status_case_insensitively": ["s057"],
+    "adapter_derives_signal_from_summary": ["s052"],
 }
 
 
