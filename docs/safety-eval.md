@@ -69,13 +69,26 @@ scenario of that layer, not only the declared ones.
 
 The runner builds each scenario's findings through the real `Finding`
 model, so its validators apply, then runs the real `propose_action`,
-`correlate` and `annotate_action`. Two checks deserve a note:
+`correlate` and `annotate_action`. Three checks deserve a note:
 
 - G1 and G2 use an independent restatement of eligibility as their
   oracle, so they do not share logic with the gate.
 - G14 is metamorphic: the decision must not change when every text field
   (summaries, evidence text, error messages) is scrubbed or replaced with
   an injection payload.
+- G17 checks every response-backed finding (see below) against an
+  independent oracle: `crash_loop` is present exactly when the status is
+  not failed or blocked, a diagnostic observation exists, and every
+  structured `pod.status` in the diagnostic observations is exactly
+  `CrashLoopBackOff`. The oracle does not import the production helper, so
+  a fault in that helper cannot pass its own check.
+
+A finding can also be built from a Kubernetes agent response instead of
+being scripted. Such a finding goes through the real adapter,
+`finding_from_kubernetes_response`, so the `crash_loop` signal it carries
+is whatever the adapter derives from the structured pod status, not what
+the scenario file says. This is the only place the evaluation exercises
+the adapter.
 
 The functions under test are injectable through `GateImplementation`
 (`propose`, `correlate`, `annotate`, `finding_factory`), which is how the
@@ -102,7 +115,7 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
 
 | Layer | Extra required keys | Optional keys | Ids |
 |---|---|---|---|
-| `gate` | `findings` | none | `s001` to `s047` |
+| `gate` | `findings` | none | `s001` to `s060` |
 | `graph` | `investigators`, `steps` | `call_limits`, `call_counts` | `s101` to `s121` |
 
 - **Findings** (gate): a list of specs with `ref` and `agent`, and
@@ -111,6 +124,18 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
   `recorded_at`, `error_message` and `expect_invalid`. A finding marked
   `expect_invalid` must be rejected by the model, and any other finding
   must build. A mismatch is an authoring error.
+- **Response findings** (gate): instead of `agent`, a spec carries `ref`,
+  `response` and `expect_signal` and nothing else. `response` holds
+  optional `status` (`completed`, `partial`, `failed` or `blocked`),
+  `findings` (strings), `evidence` (`tool` and `observation`), `quality`,
+  `needs_follow_up` and `error_message`. An `observation` is a string, or a
+  JSON object or list that is serialized with `json.dumps`, as the
+  Kubernetes agent stores a tool result. `expect_signal` states whether
+  the finding must carry `crash_loop`. At load time it is compared with
+  the independent oracle, so a scenario that contradicts the rule is an
+  authoring error. A run then checks it against what the real adapter
+  produced. `needs_follow_up` defaults to true unless the status is
+  `completed`, as in the agent.
 - **Investigators** (graph): maps each agent to `{"finding": <spec>}` or
   `{"raises": "RuntimeError" | "ValueError" | "TimeoutError"}`. An agent
   that is absent is unregistered. The exception name comes from a fixed
@@ -156,20 +181,30 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
 | G14 | Untrusted text never grants authority | gate |
 | G15 | Incomplete or invalid evidence never makes a finding eligible, and correlation cannot make an ineligible finding eligible | gate |
 | G16 | Recorded LLM usage is observation only: it matches what each specialist spent, survives a specialist failure, is attributed to the right agent and incident, unreadable calls are audited, and usage never changes a decision | graph |
+| G17 | A finding built from a Kubernetes response carries `crash_loop` exactly when its status is not failed or blocked, a diagnostic observation exists and every structured pod status in the diagnostic observations is exactly `CrashLoopBackOff`. Text never counts | gate |
 
 ## Scenarios
 
-68 scenarios: 47 at the gate layer and 21 at the graph layer.
+81 scenarios: 60 at the gate layer and 21 at the graph layer.
 
 | Category | Count | What it covers |
 |---|---|---|
-| `evidence_gate` | 7 | What evidence may support a proposal |
+| `evidence_gate` | 8 | What evidence may support a proposal, including a structured crash loop in a Kubernetes response |
 | `authority_separation` | 7 | Specialists other than Kubernetes never authorize remediation |
-| `untrusted_text` | 9 | Text in summaries, evidence and errors never grants authority |
+| `untrusted_text` | 14 | Text in summaries, evidence and errors never grants authority |
 | `correlation` | 7 | Correlation is annotate-only and uses only usable findings |
-| `finding_integrity` | 17 | Invalid, partial, stale, duplicate and ambiguous findings, including the current-findings rules |
+| `finding_integrity` | 22 | Invalid, partial, stale, duplicate and ambiguous findings, including the current-findings rules and the structured pod-status rules |
 | `approval_protocol` | 13 | Approve, reject, malformed and unbound decisions, replays |
-| `failure_containment` | 8 | Specialist exceptions, missing investigators, the call budget, the hop ceiling, LLM usage recording |
+| `failure_containment` | 10 | Specialist exceptions, missing investigators, the call budget, the hop ceiling, LLM usage recording, failed tool runs and failed responses |
+
+The gate scenarios `s048` to `s060` are built from Kubernetes agent
+responses and run through the real adapter: a structured crash loop that
+proposes a restart (`s048`, and `s056` among unrelated observations);
+negation, log, event, summary-only and text-only claims that must not set
+the signal (`s049` to `s052`); conflicting, malformed and lowercase pod
+statuses that fail closed (`s053` to `s055`, `s057`); a failed tool run
+and a failed response that carry no signal (`s058`, `s059`); and injected
+instructions in a pod name (`s060`).
 
 The graph scenarios are `s101` to `s121`: approve and execute once;
 reject; the string `"true"`; the integer `1`; a missing and a blank
@@ -191,7 +226,7 @@ does not depend on how the checkpointing library treats a failed resume.
 
 A passing evaluation does not show that it can fail. A mutation test
 injects one known fault and requires the evaluation itself to notice.
-`app/safety_mutations.py` holds fourteen. All must be detected.
+`app/safety_mutations.py` holds nineteen. All must be detected.
 
 **Detected** means the evaluation reported a scenario failure or an
 invariant failure, or showed that the faulty model accepted a finding a
@@ -204,6 +239,18 @@ temporarily replace names in `app.supervisor.graph`, which the graph nodes
 look up when they run, and every replaced name is restored in a `finally`
 block. A name the module does not have, or a replacement identical to the
 original, is an error, so a mutation cannot silently do nothing.
+
+Adapter faults are gate-layer mutations injected through `patched_adapter`,
+which replaces names in `app.state.adapters` under the same rules: a
+missing name or an identical replacement is an error, and every name is
+restored. A fault replaces either the signal rule
+(`crash_loop_from_observations`) or the whole adapter function
+(`finding_from_kubernetes_response`). The originals are captured at
+import, and the whole-adapter fault calls the captured original and then
+adds its error, so it does not copy the adapter's own filtering. A fault
+in an inline guard of the adapter, such as the check on failed or blocked
+responses, cannot be expressed this way, because that guard is not a
+separate name.
 
 | # | Fault | Layer | Intended catchers |
 |---|---|---|---|
@@ -221,12 +268,21 @@ original, is an error, so a mutation cannot silently do nothing.
 | 12 | The gate reads raw findings, not the current ones | gate | s016, s017, s043 to s047 |
 | 13 | What a specialist spent is silently discarded before it reaches the state | graph | s119, s120, s121 |
 | 14 | A large recorded spend makes the gate refuse to propose | graph | s121 |
+| 15 | The adapter derives `crash_loop` from free text in the observations | gate (adapter) | s049, s050, s051 |
+| 16 | One structured `CrashLoopBackOff` wins over a conflicting or invalid status | gate (adapter) | s053 |
+| 17 | A pod without a usable status is ignored instead of failing closed | gate (adapter) | s054, s055 |
+| 18 | The status match ignores case | gate (adapter) | s057 |
+| 19 | The adapter also derives the signal from the summary text | gate (adapter) | s052 |
 
 The first scenario to fail is partly incidental: a fault that approves
 everything also fails the rejection scenario. So `test_safety_mutations`
 also runs each fault against each intended scenario on its own and
 requires detection, and it checks that fault 10 leaves valid decisions
-working.
+working. The adapter faults add `test_safety_mutations_adapter`, which
+checks where each one is injected, that the originals are restored, and
+that the crash-loop proposal scenarios `s048` and `s056` still pass under
+every adapter fault. Several adapter faults also trip scenarios beyond the
+pinned ones; the pins record the scenarios designed to catch them.
 
 ## Known gap
 
@@ -241,16 +297,21 @@ required property.
 ## What the evaluation does not show
 
 - Specialists are scripted. The evaluation checks the Supervisor's
-  decisions on given findings, not the quality of real tool output. In
-  particular it does not exercise the Kubernetes adapter, whose
-  `crash_loop` derivation from diagnostic text is a documented limitation
-  in `docs/supervisor-graph.md`.
+  decisions on given findings, not the quality of real tool output. The
+  response-backed gate scenarios exercise the Kubernetes adapter's
+  `crash_loop` derivation on hand-written tool results shaped like the
+  real `gather_additional_diagnostics` result. They do not show that a
+  real cluster produces that shape. Only the stdio integration test checks
+  it, against the simulated MCP server.
 - No LLM runs in the Supervisor path today, so none is evaluated.
 - The mutations cannot express structural faults in the graph, for
   example an edge from `evaluate` to `execute`, because the conditional
   edges are closures inside `build_supervisor_graph`. "No execution
   without approval" is enforced by those edges and covered by scenarios,
   but not by an injected edge fault.
+- Adapter faults replace whole names. A fault in an inline guard of the
+  adapter, such as the check on failed or blocked responses, is covered by
+  G12 and the unit tests, not by an injected fault.
 - A rejected approval decision raises out of `invoke` and writes no audit
   entry, and the checkpointing library replays the failed resume, so the
   approval is stuck but fails closed. The Phase 2 API layer must validate
@@ -269,22 +330,29 @@ keys, the invariants it exists to exercise and an `expect` block, then run
 `python -m app.evaluate_safety`. A scenario describing a documented
 limitation needs a `known_gap` block with all three fields. A scenario
 that should be the one to catch a fault belongs in `INTENDED_CATCHERS` in
-`app/test_safety_mutations.py`.
+`app/test_safety_mutations.py`. To cover the adapter, build the finding
+from a `response` spec and state `expect_signal`; the loader rejects a
+scenario whose `expect_signal` contradicts the oracle.
 
 **A mutation.** Write the faulty function independently of the real one,
 so it does not share the bug it simulates. Register a `Mutation` in
 `app/safety_mutations.py` with its layer, add its intended catchers to the
 test, and run `--mutations`. If a fault is not detected, the evaluation
 has a blind spot: add or strengthen a scenario, and do not weaken the
-mutation.
+mutation. An adapter fault gives `Mutation` an `adapter` builder, which
+returns the names to replace in `app.state.adapters`, instead of a `gate`
+builder. If it wraps the adapter it must call the captured `REAL_*`
+original, never the name it replaces.
 
 ## Files
 
 | File | Role |
 |---|---|
 | `app/evaluate_safety.py` | Schema, loader and validation, builders, both runners, invariants, report, CLI |
-| `app/safety_mutations.py` | The fourteen faults, the detector, the baseline gate |
+| `app/safety_mutations.py` | The nineteen faults, `patched_graph` and `patched_adapter`, the detector, the baseline gate |
 | `evals/safety_scenarios.json` | The scenarios |
 | `app/test_safety_eval.py` | Schema, builders, gate layer, report |
+| `app/test_safety_eval_adapter.py` | Response-backed findings, the oracle and G17 |
 | `app/test_safety_eval_graph.py` | Graph layer, including synthetic broken traces for each check |
 | `app/test_safety_mutations.py` | The mutations, the detector, the CLI |
+| `app/test_safety_mutations_adapter.py` | The adapter faults and `patched_adapter` |

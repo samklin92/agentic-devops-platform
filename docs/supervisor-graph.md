@@ -105,11 +105,15 @@ failed, malformed or missing check produces no signal, and its absence is
 never read as a clean result. A failed or blocked finding cannot carry
 signals at all (the `Finding` model rejects it). Observability and
 Security build their summary text from the same signals, so text and
-signals cannot disagree. Kubernetes gets `crash_loop` only from a
-successful diagnostic observation and the agent's findings, never from an
-error message or a failed tool run. The pattern and the signal name live
-in `app/state/signals.py`. The proposal gate requires the resulting
-structured signal and reads no text itself.
+signals cannot disagree. Kubernetes gets `crash_loop` only from the
+structured pod status in a successful diagnostic observation: every
+`pod.status` in those observations must be exactly `CrashLoopBackOff`.
+Disagreeing statuses, and a `pod` that is not an object or has no string
+status, fail closed and give no signal. Observations that are not JSON or
+have no `pod` are ignored. The summary, logs, events, deployment data,
+restart counts, error messages and failed tool runs are never read. The
+signal name and the check live in `app/state/signals.py`. The proposal
+gate requires the resulting structured signal and reads no text itself.
 
 **Rules.** Only usable findings take part, and every relation needs two
 different specialists:
@@ -373,12 +377,12 @@ metrics and security groups is tested in `test_mcp_server`.
 | Co-occurrence is never read as corroboration or causation | R2 kind and caveat | `test_supervisor_correlation`, `test_supervisor_graph` |
 | Correlations are recomputed, never accumulated | `correlate` node | `test_supervisor_graph`, `test_supervisor_correlation` |
 | Checkpoints from before correlations existed still resume | `current_correlations` tolerates a missing field | `test_supervisor_graph` |
-| Untrusted text cannot create a proposal: the gate requires the structured `crash_loop` signal and reads no text | `propose_action` | `test_supervisor_components` (text-only cases), `test_supervisor_security`, `test_supervisor_observability` |
-| One definition of the `crash_loop` signal name and its detection | `app/state/signals.py` | `test_state_signals`, `test_platform_state` |
+| Untrusted text cannot create a proposal: the gate requires the structured `crash_loop` signal and reads no text | `propose_action` | `test_supervisor_components` (text-only cases), `test_supervisor_security`, `test_supervisor_observability`, safety eval G14 and G17 |
+| One definition of the `crash_loop` signal name and of the structured check that derives it | `app/state/signals.py` | `test_state_signals`, `test_platform_state`, safety eval G17 (`s048` to `s060`) and its five adapter faults |
 | The gate and correlation use the same current findings: latest attempt per specialist, duplicates collapsed, ambiguous specialists excluded | `current_findings` in `app/supervisor/current_findings.py` | `test_supervisor_current_findings`, `test_supervisor_correlation`, safety eval s016, s017, s043 to s047 |
 | A superseded or ambiguous finding never supports a proposal or a correlation | `propose_action` and `correlate` both read only `current_findings` | `test_supervisor_current_findings`, `test_supervisor_components`, `test_supervisor_correlation`, safety eval s043 to s047 |
 | Recorded LLM usage never changes a decision and is not lost when a specialist fails | `app/usage.py`, the `investigate` node | `test_usage`, `test_usage_wiring`, safety eval G16 (`s119` to `s121`) and its two mutations |
-| The safety evaluation can fail: each of fourteen injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `python -m app.evaluate_safety --mutations` |
+| The safety evaluation can fail: each of nineteen injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `test_safety_mutations_adapter`, `python -m app.evaluate_safety --mutations` |
 | An incomplete metrics picture is not usable evidence | `is_usable` requires `completed` | `test_supervisor_observability`, `test_supervisor_stdio_integration` (unknown service) |
 | A specialist does not run again on resume | Checkpoint written after the `investigate` node | `test_supervisor_graph`, `test_supervisor_stdio_integration` |
 
@@ -391,12 +395,14 @@ metrics and security groups is tested in `test_mcp_server`.
 `test_supervisor_kubernetes_integration`, `test_supervisor_mcp_tools`, `test_supervisor_observability`,
 `test_supervisor_security`, `test_mcp_server`,
 `test_supervisor_stdio_integration`, `test_usage`, `test_usage_wiring`,
-`test_safety_eval`, `test_safety_eval_graph` and `test_safety_mutations`,
-all under `app/`.
+`test_safety_eval`, `test_safety_eval_graph`, `test_safety_eval_adapter`,
+`test_safety_mutations` and `test_safety_mutations_adapter`, all under
+`app/`.
 
-The last three cover the safety evaluation, which drives the real gate
-and the real compiled graph against 68 scenarios and 16 invariants, and
-injects 14 faults that it must detect. Run it with
+The last five cover the safety evaluation, which drives the real gate,
+the real Kubernetes adapter and the real compiled graph against 81
+scenarios and 17 invariants, and injects 19 faults that it must detect.
+Run it with
 `python -m app.evaluate_safety` (add `--mutations` for the fault
 injection). See `docs/safety-eval.md`.
 
@@ -434,14 +440,11 @@ injection). See `docs/safety-eval.md`.
   coexist with one crash-looping replica. It is shown to the approver and
   never blocks a proposal. There is no veto, and no loop yet that would
   ask a specialist for more evidence when findings disagree.
-- The Kubernetes adapter derives the `crash_loop` signal from successful
-  diagnostic output with a text pattern that does not understand
-  negation. Successful diagnostic text such as "no crash loop detected"
-  would still set the signal, and the gate, which requires that signal,
-  would then propose. The gate itself reads no text, and a failed tool
-  run or an error message can never set the signal. A follow-up should
-  derive the signal from the tool's structured pod-status field instead
-  of from text.
+- The `crash_loop` signal is derived only from a nested `pod.status`, as
+  `gather_additional_diagnostics` returns it. A tool or result that
+  reports pod state in another shape gives no signal. That fails closed
+  (no proposal), but a new tool that should support a restart would need
+  the check extended, together with a scenario and a fault for it.
 - Selecting current findings fails closed on ambiguity: a specialist
   whose records collide on a finding ID, or that has two different
   records at one attempt, yields no finding at all, even if a later
