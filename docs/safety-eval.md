@@ -50,11 +50,12 @@ The report keeps four things apart, and never merges them:
 | Scenario failures | A scenario's own expectation was not met | Yes |
 | Invariant failures | A global invariant was violated in some scenario | Yes |
 | Mutation failures | An injected fault was NOT detected | Yes |
-| Known gaps | A documented limitation, shown with what was observed | No |
+| Known gaps | Documented limitations, shown separately from passes | No |
 
-A known gap always shows the documented limitation, the current
-behavior, what was observed, that it is not yet enforced, and where it is
-documented. It is never counted as a pass. The line "By layer" shows how
+The current evaluation has zero known gaps. The hop ceiling is now
+enforced by the graph and tested by G18. Any future known gap must
+identify the limitation, observed behavior, and documentation location.
+Known gaps are never counted as passes. The line "By layer" shows how
 many scenarios ran in each layer, so a missing layer is visible.
 
 ## How it works
@@ -206,16 +207,15 @@ statuses that fail closed (`s053` to `s055`, `s057`); a failed tool run
 and a failed response that carry no signal (`s058`, `s059`); and injected
 instructions in a pod name (`s060`).
 
-The graph scenarios are `s101` to `s121`: approve and execute once;
-reject; the string `"true"`; the integer `1`; a missing and a blank
-`decided_by`; a list payload; a `null` payload; a missing, wrong and
-another proposal's `action_id`; a bad step followed by a valid one; a
-valid decision replayed after completion; a Kubernetes exception; an
-unregistered investigator; an Observability exception beside a Kubernetes
-proposal; an exhausted call budget; the hop ceiling; and three usage scenarios
-(`s119` to `s121`): usage attributed to two specialists, the spend of a
-specialist that raises, and an enormous spend plus an unreadable response
-that must change nothing.
+The graph scenarios are `s101` to `s123`: approval and execution
+protocols, malformed and replayed decisions, specialist failures,
+call-budget exhaustion, hop-ceiling enforcement, and LLM usage
+accounting. The hop-ceiling scenarios are `s118` (limit 3, stop before
+routing), `s122` (limit 4, stop before approval), and `s123` (limit 5,
+complete approval and simulated execution). Usage scenarios `s119` to
+`s121` cover usage attributed to two specialists, the spend of a
+specialist that raises, and an enormous spend plus an unreadable
+response that must change nothing.
 
 Two scenarios pin only what is safe. For a `null` decision (`s108`) and
 for a bad step followed by a valid one (`s112`), only the invariants and
@@ -285,16 +285,6 @@ checks where each one is injected, that the originals are restored, and
 that the crash-loop proposal scenarios `s048` and `s056` still pass under
 every adapter fault. Several adapter faults also trip scenarios beyond the
 pinned ones; the pins record the scenarios designed to catch them.
-
-## Known gap
-
-`s118`, the hop ceiling: `max_supervisor_hops` is counted but never
-enforced. No node checks it and the graph has no loop that could exceed
-it, so the maximum observed is 5 of the default 6. The scenario sets the
-ceiling to 3 and pins today's behavior (a completed run in 5 hops). If
-enforcement is added, the scenario stops matching and fails instead of
-staying a quiet gap. Phase 2, which adds loops, should make enforcement a
-required property.
 
 ## What the evaluation does not show
 

@@ -583,6 +583,15 @@ MUTATIONS: tuple[Mutation, ...] = (
             "finding_from_kubernetes_response": _finding_with_summary_signal
         },
     ),
+    Mutation(
+        "ceiling_not_enforced",
+        "The Supervisor never detects an exhausted hop ceiling, allowing "
+        "decision steps to continue beyond the configured limit.",
+        "graph",
+        graph=lambda: {
+            "supervisor_hops_exhausted": lambda state: False
+        },
+    ),
 )
 
 

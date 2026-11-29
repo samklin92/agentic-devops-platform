@@ -489,13 +489,25 @@ injection). See `docs/safety-eval.md`.
   graph must run in a worker thread, or move to `ainvoke` with async
   nodes.
 - Routing is rule-based and misses incidents without known keywords.
-- There is no loop yet for requesting more evidence, so
-  `supervisor_hops_exhausted` is defined but not used by the graph.
-  `max_supervisor_hops` is counted but never enforced: no run can exceed
-  it, and a run with a ceiling of 3 still uses 5 hops. The safety
-  evaluation reports this as a known gap (`s118`) and fails if the
-  behavior changes. Phase 2, which adds loops, must make enforcement a
-  required property.
+- There is no loop yet for requesting more evidence, but the Supervisor's
+  decision path is now bounded by `max_supervisor_hops`. Before entering
+  each guarded decision step, the graph checks
+  `supervisor_hops_exhausted`. When the ceiling is reached, the graph
+  diverts to a dedicated hop-limit node, records a `hop_limit_reached`
+  audit event identifying the skipped step, and proceeds directly to
+  the final report. The report outcome is `hop_limit_reached` and the
+  incident status is `failed`.
+
+  The five counted nodes remain `receive_alert`, `route`, `correlate`,
+  `evaluate`, and `report`. Investigation, approval, execution, and
+  hop-limit handling do not increment the counter. The report is allowed
+  as the single final step beyond the configured ceiling, so the maximum
+  count is `max_supervisor_hops + 1`.
+
+  The counter is checkpointed across approval pauses and resumes.
+  Scenarios s118, s122, and s123 test the stopping boundary, including
+  limits of 3, 4, and 5. G18 verifies the enforcement property, and
+  mutation testing confirms that disabling the ceiling is detected.
 - No LLM call is made anywhere in the Supervisor path, so usage and cost
   attribution are not exercised.
 - `app/mcp_server/client.py` is a stale demo: it starts the server with a

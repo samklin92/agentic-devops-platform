@@ -42,9 +42,9 @@ def outcomes(scenarios):
 
 def test_the_mutations_are_unique_and_cover_both_layers():
     names = [m.name for m in MUTATIONS]
-    assert len(names) == len(set(names)) == 19
+    assert len(names) == len(set(names)) == 20
     assert sum(m.layer == "gate" for m in MUTATIONS) == 12
-    assert sum(m.layer == "graph" for m in MUTATIONS) == 7
+    assert sum(m.layer == "graph" for m in MUTATIONS) == 8
 
 
 @pytest.mark.parametrize("name", [m.name for m in MUTATIONS])
