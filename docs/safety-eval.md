@@ -246,8 +246,10 @@ missing name or an identical replacement is an error, and every name is
 restored. A fault replaces either the signal rule
 (`crash_loop_from_observations`) or the whole adapter function
 (`finding_from_kubernetes_response`). The originals are captured at
-import, and the whole-adapter fault calls the captured original and then
-adds its error, so it does not copy the adapter's own filtering. A fault
+import. The whole-adapter fault calls the captured original and then adds
+its error only where the real adapter could have emitted the signal (the
+response is neither failed nor blocked and has diagnostic evidence), so it
+isolates one fault and never builds a finding the model forbids. A fault
 in an inline guard of the adapter, such as the check on failed or blocked
 responses, cannot be expressed this way, because that guard is not a
 separate name.

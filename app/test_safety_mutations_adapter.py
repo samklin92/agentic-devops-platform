@@ -1,5 +1,7 @@
 """Tests for the adapter faults of the mutation tests (milestone 2)."""
 
+import json
+
 import pytest
 
 import app.safety_mutations as sm
@@ -103,6 +105,53 @@ def test_the_summary_fault_calls_the_original_adapter_not_itself():
             "crash_loop"
         ]
     assert adapter_module.finding_from_kubernetes_response is real_adapter
+
+
+@pytest.mark.parametrize("status", ["failed", "blocked"])
+def test_summary_fault_preserves_failed_and_blocked_response_guards(status):
+    item = build_response(
+        {
+            "status": status,
+            "findings": ["Pod is in CrashLoopBackOff"],
+            "evidence": [
+                {
+                    "tool": "gather_additional_diagnostics",
+                    "observation": structured("Running"),
+                }
+            ],
+        },
+        "inc-1",
+    )
+    with patched_adapter(
+        finding_from_kubernetes_response=sm._finding_with_summary_signal
+    ):
+        finding = adapter_module.finding_from_kubernetes_response(item)
+    assert "crash_loop" not in finding.signals
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        [
+            {
+                "tool": "gather_additional_diagnostics",
+                "observation": json.dumps({"execution_failed": True}),
+            }
+        ],
+        [],
+    ],
+    ids=["only a failed tool run", "no evidence"],
+)
+def test_summary_fault_does_not_create_signal_without_diagnostic_evidence(evidence):
+    item = build_response(
+        {"findings": ["Pod is in CrashLoopBackOff"], "evidence": evidence},
+        "inc-1",
+    )
+    with patched_adapter(
+        finding_from_kubernetes_response=sm._finding_with_summary_signal
+    ):
+        finding = adapter_module.finding_from_kubernetes_response(item)
+    assert "crash_loop" not in finding.signals
 
 
 def test_the_captured_originals_are_the_real_functions():

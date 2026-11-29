@@ -396,13 +396,23 @@ def _crash_loop_matching_case_insensitively(observations: Any) -> bool:
 def _finding_with_summary_signal(response: Any) -> Finding:
     """Fault 19: the signal is also derived from the summary text.
 
-    The real adapter runs first, through the function captured at import, so
-    its evidence filtering and status rules are not copied here. The fault
-    only adds the signal when the summary mentions a crash loop.
+    The real adapter runs first, through the function captured at import. The
+    fault then adds the signal only where the real adapter could have emitted
+    one: the response is neither failed nor blocked and has diagnostic
+    evidence, using the adapter's own is_execution_failure helper. So the
+    only thing that is wrong is that the summary is read, and the fault never
+    builds a finding that the Finding model forbids.
     """
     finding = REAL_FINDING_FROM_RESPONSE(response)
-    if CRASH_LOOP_SIGNAL not in finding.signals and _CRASH_LOOP_TEXT.search(
-        finding.summary
+    has_diagnostic_evidence = any(
+        not adapter_module.is_execution_failure(item.observation)
+        for item in response.evidence
+    )
+    if (
+        has_diagnostic_evidence
+        and response.status not in ("failed", "blocked")
+        and CRASH_LOOP_SIGNAL not in finding.signals
+        and _CRASH_LOOP_TEXT.search(finding.summary)
     ):
         return finding.model_copy(update={"signals": [CRASH_LOOP_SIGNAL]})
     return finding
