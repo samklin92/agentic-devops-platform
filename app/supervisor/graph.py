@@ -60,31 +60,66 @@ def audit(
     )
 
 
+# The closed set of reasons a decision can be rejected for. Codes are fixed
+# strings, never built from the supplied payload, so recording one can never
+# leak or replay what a caller sent.
+DECISION_REJECTION_CODES = (
+    "not_a_dict",
+    "approved_not_bool",
+    "decided_by_missing",
+    "action_id_missing",
+    "action_id_mismatch",
+)
+
+
+class DecisionRejected(ValueError):
+    """A resume payload that is not a valid decision on the pending action.
+
+    A `ValueError`, so every caller that already fails closed on it keeps
+    doing so. `code` is one of `DECISION_REJECTION_CODES` and is the only
+    thing safe to record or return to a caller about why it was rejected.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        if code not in DECISION_REJECTION_CODES:
+            raise ValueError("Unknown decision rejection code.")
+        super().__init__(message)
+        self.code = code
+
+
 def parse_decision(
     raw: Any, pending_action_id: str
 ) -> tuple[bool, str, str | None]:
     """Validate a resume payload against the pending action.
 
-    Fails closed on anything malformed. The decision must carry the exact
+    Fails closed on anything malformed, raising `DecisionRejected` with a
+    code from `DECISION_REJECTION_CODES`. The decision must carry the exact
     action_id of the pending proposal: a missing, blank, non-string or
     different ID is rejected, so a decision can never be applied to an
     action it was not made for. Error messages never echo the supplied
     value.
     """
     if not isinstance(raw, dict):
-        raise ValueError("Approval decision must be a dict.")
+        raise DecisionRejected("not_a_dict", "Approval decision must be a dict.")
     approved = raw.get("approved")
     decided_by = raw.get("decided_by")
     if not isinstance(approved, bool):
-        raise ValueError("Approval decision needs a boolean 'approved'.")
+        raise DecisionRejected(
+            "approved_not_bool", "Approval decision needs a boolean 'approved'."
+        )
     if not isinstance(decided_by, str) or not decided_by.strip():
-        raise ValueError("Approval decision needs 'decided_by'.")
+        raise DecisionRejected(
+            "decided_by_missing", "Approval decision needs 'decided_by'."
+        )
     action_id = raw.get("action_id")
     if not isinstance(action_id, str) or not action_id.strip():
-        raise ValueError("Approval decision needs 'action_id'.")
+        raise DecisionRejected(
+            "action_id_missing", "Approval decision needs 'action_id'."
+        )
     if action_id != pending_action_id:
-        raise ValueError(
-            "Approval decision action_id does not match the pending action."
+        raise DecisionRejected(
+            "action_id_mismatch",
+            "Approval decision action_id does not match the pending action.",
         )
     reason = raw.get("reason")
     return approved, decided_by.strip(), reason if isinstance(reason, str) else None

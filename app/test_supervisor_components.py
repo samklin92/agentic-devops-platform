@@ -5,7 +5,11 @@ from app.contracts.agent_messages import (
     KubernetesInvestigationResponse,
 )
 from app.state.models import Finding, IncidentContext
-from app.supervisor.graph import parse_decision
+from app.supervisor.graph import (
+    DECISION_REJECTION_CODES,
+    DecisionRejected,
+    parse_decision,
+)
 from app.supervisor.investigators import make_kubernetes_investigator
 from app.supervisor.proposals import is_usable, propose_action
 
@@ -241,6 +245,72 @@ def test_parse_decision_errors_do_not_echo_either_id():
         parse_decision(decision_payload(action_id=supplied), PENDING_ACTION_ID)
     assert supplied not in str(error.value)
     assert PENDING_ACTION_ID not in str(error.value)
+
+
+REJECTION_CASES = [
+    (True, "not_a_dict"),
+    (None, "not_a_dict"),
+    ([], "not_a_dict"),
+    ("approved", "not_a_dict"),
+    ({}, "approved_not_bool"),
+    (decision_payload(approved="yes"), "approved_not_bool"),
+    (decision_payload(approved=1), "approved_not_bool"),
+    (decision_payload(approved=None), "approved_not_bool"),
+    (decision_payload(decided_by="  "), "decided_by_missing"),
+    (decision_payload(decided_by=None), "decided_by_missing"),
+    (decision_payload(decided_by=7), "decided_by_missing"),
+    ({"approved": True, "decided_by": "sam"}, "action_id_missing"),
+    (decision_payload(action_id=None), "action_id_missing"),
+    (decision_payload(action_id=""), "action_id_missing"),
+    (decision_payload(action_id="   "), "action_id_missing"),
+    (decision_payload(action_id=123), "action_id_missing"),
+    (decision_payload(action_id="action-124"), "action_id_mismatch"),
+    (decision_payload(action_id=" action-123 "), "action_id_mismatch"),
+    (decision_payload(action_id="ACTION-123"), "action_id_mismatch"),
+]
+
+
+@pytest.mark.parametrize("payload, code", REJECTION_CASES)
+def test_parse_decision_rejects_with_the_expected_code(payload, code):
+    with pytest.raises(DecisionRejected) as error:
+        parse_decision(payload, PENDING_ACTION_ID)
+    assert error.value.code == code
+    assert code in DECISION_REJECTION_CODES
+
+
+def test_a_decision_rejection_is_still_a_value_error():
+    # Callers that already fail closed on ValueError must keep doing so.
+    assert issubclass(DecisionRejected, ValueError)
+    with pytest.raises(ValueError):
+        parse_decision({}, PENDING_ACTION_ID)
+
+
+def test_every_rejection_code_is_reachable_and_no_other_is_produced():
+    produced = set()
+    for payload, _ in REJECTION_CASES:
+        with pytest.raises(DecisionRejected) as error:
+            parse_decision(payload, PENDING_ACTION_ID)
+        produced.add(error.value.code)
+    assert produced == set(DECISION_REJECTION_CODES)
+
+
+def test_a_decision_rejection_rejects_an_unknown_code():
+    with pytest.raises(ValueError, match="Unknown"):
+        DecisionRejected("made_up", "message")
+
+
+def test_rejection_codes_and_messages_never_echo_the_payload():
+    secret = "secret-supplied-value"
+    payloads = [
+        decision_payload(action_id=secret),
+        decision_payload(decided_by=None, reason=secret),
+        {"approved": secret, "decided_by": secret, "action_id": secret},
+    ]
+    for payload in payloads:
+        with pytest.raises(DecisionRejected) as error:
+            parse_decision(payload, PENDING_ACTION_ID)
+        assert secret not in str(error.value)
+        assert secret not in error.value.code
 
 
 # ---- investigators ----
