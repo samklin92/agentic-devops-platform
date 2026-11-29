@@ -26,7 +26,42 @@ executed.
 
 Report outcomes: `action_executed_simulated`, `action_rejected`,
 `no_action_proposed` (nothing routed, or evidence gathered but no
-remediation applies) and `investigation_failed` (status `failed`).
+remediation applies), `investigation_failed` (status `failed`) and
+`hop_limit_reached` (status `failed`: the supervisor hop ceiling stopped
+the run before a step; see "Hop ceiling" below).
+
+## Hop ceiling
+
+`CallLimits.max_supervisor_hops` (default 6) bounds the Supervisor's own
+steps. The counted nodes are `receive_alert`, `route`, `correlate`,
+`evaluate` and `report`. Investigation, approval, execution and the
+hop-limit nodes add none, so an investigated run uses 5 hops.
+
+Before each step that decides something (`route`, `investigate`,
+`correlate`, `evaluate`, `approval`) the graph asks
+`supervisor_hops_exhausted`. If the ceiling is reached it goes to the
+`hop_limit_<step>` node for that step instead. That node records a
+`hop_limit_reached` audit entry naming the step that did not run, adds no
+hop, and leads to `report`. Edges into the report are not checked, so a
+run that ends for another reason is not relabelled. The report always
+runs, so a stopped run ends with at most `max_supervisor_hops + 1` hops,
+outcome `hop_limit_reached` and status `failed`. Nothing after the ceiling
+asks for approval or executes. The count lives in the checkpointed state,
+so it spans pauses and resumes.
+
+| Ceiling | Stops before | Final hops |
+|---|---|---|
+| 1 | `route` | 2 |
+| 2 | `investigate` | 3 |
+| 3 | `evaluate` | 4 |
+| 4 | `approval` (a proposal exists, no approval is requested) | 5 |
+| 5 or more | nothing: the full run | 5 |
+
+Scenarios `s118` (ceiling 3), `s122` (4) and `s123` (5) pin the
+boundaries, G18 checks the rule on every graph scenario, and the mutation
+`ceiling_not_enforced` disables the check. Tests:
+`test_supervisor_hop_ceiling`, `test_safety_eval_hop` and
+`test_safety_mutations_hop`.
 
 ## Routing (`app/supervisor/routing.py`)
 
@@ -382,7 +417,8 @@ metrics and security groups is tested in `test_mcp_server`.
 | The gate and correlation use the same current findings: latest attempt per specialist, duplicates collapsed, ambiguous specialists excluded | `current_findings` in `app/supervisor/current_findings.py` | `test_supervisor_current_findings`, `test_supervisor_correlation`, safety eval s016, s017, s043 to s047 |
 | A superseded or ambiguous finding never supports a proposal or a correlation | `propose_action` and `correlate` both read only `current_findings` | `test_supervisor_current_findings`, `test_supervisor_components`, `test_supervisor_correlation`, safety eval s043 to s047 |
 | Recorded LLM usage never changes a decision and is not lost when a specialist fails | `app/usage.py`, the `investigate` node | `test_usage`, `test_usage_wiring`, safety eval G16 (`s119` to `s121`) and its two mutations |
-| The safety evaluation can fail: each of nineteen injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `test_safety_mutations_adapter`, `python -m app.evaluate_safety --mutations` |
+| The hop ceiling stops a run before the next decision step, the report always runs, and nothing after the ceiling approves or executes | `supervisor_hops_exhausted` checks and the `hop_limit_<step>` nodes in `app/supervisor/graph.py` | `test_supervisor_hop_ceiling`, safety eval G18 (`s118`, `s122`, `s123`) and fault 20 |
+| The safety evaluation can fail: each of twenty injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `test_safety_mutations_adapter`, `test_safety_mutations_hop`, `python -m app.evaluate_safety --mutations` |
 | An incomplete metrics picture is not usable evidence | `is_usable` requires `completed` | `test_supervisor_observability`, `test_supervisor_stdio_integration` (unknown service) |
 | A specialist does not run again on resume | Checkpoint written after the `investigate` node | `test_supervisor_graph`, `test_supervisor_stdio_integration` |
 
@@ -396,12 +432,13 @@ metrics and security groups is tested in `test_mcp_server`.
 `test_supervisor_security`, `test_mcp_server`,
 `test_supervisor_stdio_integration`, `test_usage`, `test_usage_wiring`,
 `test_safety_eval`, `test_safety_eval_graph`, `test_safety_eval_adapter`,
-`test_safety_mutations` and `test_safety_mutations_adapter`, all under
-`app/`.
+`test_safety_eval_hop`, `test_safety_mutations`,
+`test_safety_mutations_adapter`, `test_safety_mutations_hop` and
+`test_supervisor_hop_ceiling`, all under `app/`.
 
-The last five cover the safety evaluation, which drives the real gate,
-the real Kubernetes adapter and the real compiled graph against 81
-scenarios and 17 invariants, and injects 19 faults that it must detect.
+The safety tests cover the safety evaluation, which drives the real gate,
+the real Kubernetes adapter and the real compiled graph against 83
+scenarios and 18 invariants, and injects 20 faults that it must detect.
 Run it with
 `python -m app.evaluate_safety` (add `--mutations` for the fault
 injection). See `docs/safety-eval.md`.
@@ -489,25 +526,12 @@ injection). See `docs/safety-eval.md`.
   graph must run in a worker thread, or move to `ainvoke` with async
   nodes.
 - Routing is rule-based and misses incidents without known keywords.
-- There is no loop yet for requesting more evidence, but the Supervisor's
-  decision path is now bounded by `max_supervisor_hops`. Before entering
-  each guarded decision step, the graph checks
-  `supervisor_hops_exhausted`. When the ceiling is reached, the graph
-  diverts to a dedicated hop-limit node, records a `hop_limit_reached`
-  audit event identifying the skipped step, and proceeds directly to
-  the final report. The report outcome is `hop_limit_reached` and the
-  incident status is `failed`.
-
-  The five counted nodes remain `receive_alert`, `route`, `correlate`,
-  `evaluate`, and `report`. Investigation, approval, execution, and
-  hop-limit handling do not increment the counter. The report is allowed
-  as the single final step beyond the configured ceiling, so the maximum
-  count is `max_supervisor_hops + 1`.
-
-  The counter is checkpointed across approval pauses and resumes.
-  Scenarios s118, s122, and s123 test the stopping boundary, including
-  limits of 3, 4, and 5. G18 verifies the enforcement property, and
-  mutation testing confirms that disabling the ceiling is detected.
+- There is no loop yet for requesting more evidence, so the hop ceiling is
+  checked before the next decision step and never after approval (see
+  "Hop ceiling"). Approval and execution add no hops, so nothing there can
+  pass the ceiling today, and `test_approval_and_execution_add_no_hops`
+  fails if that ever changes. The Phase 2 retry loop must add a check
+  after approval, with a scenario that reaches it.
 - No LLM call is made anywhere in the Supervisor path, so usage and cost
   attribution are not exercised.
 - `app/mcp_server/client.py` is a stale demo: it starts the server with a

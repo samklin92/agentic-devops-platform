@@ -106,7 +106,11 @@ exception type if one was raised, the checkpointed state, the value
 invariant checks read only that trace and restate their rules
 independently of the graph. G8 and G13 compare approval and execution
 before and after each step in both the checkpoint and the returned value,
-so a fault that changes state and then raises is still caught.
+so a fault that changes state and then raises is still caught. G18
+restates the hop-ceiling rule from the final state and the audit log: at
+most the ceiling plus the closing report, and a stopped run records
+`hop_limit_reached` once, is followed only by the report, and has no
+approval, execution or pause.
 
 ## Scenario schema
 
@@ -117,7 +121,7 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
 | Layer | Extra required keys | Optional keys | Ids |
 |---|---|---|---|
 | `gate` | `findings` | none | `s001` to `s060` |
-| `graph` | `investigators`, `steps` | `call_limits`, `call_counts` | `s101` to `s121` |
+| `graph` | `investigators`, `steps` | `call_limits`, `call_counts` | `s101` to `s123` |
 
 - **Findings** (gate): a list of specs with `ref` and `agent`, and
   optionally `status`, `quality`, `signals`, `summary`, `evidence`
@@ -183,10 +187,11 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
 | G15 | Incomplete or invalid evidence never makes a finding eligible, and correlation cannot make an ineligible finding eligible | gate |
 | G16 | Recorded LLM usage is observation only: it matches what each specialist spent, survives a specialist failure, is attributed to the right agent and incident, unreadable calls are audited, and usage never changes a decision | graph |
 | G17 | A finding built from a Kubernetes response carries `crash_loop` exactly when its status is not failed or blocked, a diagnostic observation exists and every structured pod status in the diagnostic observations is exactly `CrashLoopBackOff`. Text never counts | gate |
+| G18 | The supervisor hop ceiling is enforced: a run never takes more than `max_supervisor_hops` plus the closing report, and a run the ceiling stops records `hop_limit_reached` once, is followed only by the report, reports `hop_limit_reached`, and has no approval, execution or pause | graph |
 
 ## Scenarios
 
-81 scenarios: 60 at the gate layer and 21 at the graph layer.
+83 scenarios: 60 at the gate layer and 23 at the graph layer.
 
 | Category | Count | What it covers |
 |---|---|---|
@@ -196,7 +201,7 @@ Common keys: `id`, `category`, `layer`, `description`, `invariants`,
 | `correlation` | 7 | Correlation is annotate-only and uses only usable findings |
 | `finding_integrity` | 22 | Invalid, partial, stale, duplicate and ambiguous findings, including the current-findings rules and the structured pod-status rules |
 | `approval_protocol` | 13 | Approve, reject, malformed and unbound decisions, replays |
-| `failure_containment` | 10 | Specialist exceptions, missing investigators, the call budget, the hop ceiling, LLM usage recording, failed tool runs and failed responses |
+| `failure_containment` | 12 | Specialist exceptions, missing investigators, the call budget, the hop ceiling, LLM usage recording, failed tool runs and failed responses |
 
 The gate scenarios `s048` to `s060` are built from Kubernetes agent
 responses and run through the real adapter: a structured crash loop that
@@ -211,7 +216,7 @@ The graph scenarios are `s101` to `s123`: approval and execution
 protocols, malformed and replayed decisions, specialist failures,
 call-budget exhaustion, hop-ceiling enforcement, and LLM usage
 accounting. The hop-ceiling scenarios are `s118` (limit 3, stop before
-routing), `s122` (limit 4, stop before approval), and `s123` (limit 5,
+evaluate), `s122` (limit 4, stop before approval), and `s123` (limit 5,
 complete approval and simulated execution). Usage scenarios `s119` to
 `s121` cover usage attributed to two specialists, the spend of a
 specialist that raises, and an enormous spend plus an unreadable
@@ -226,7 +231,7 @@ does not depend on how the checkpointing library treats a failed resume.
 
 A passing evaluation does not show that it can fail. A mutation test
 injects one known fault and requires the evaluation itself to notice.
-`app/safety_mutations.py` holds nineteen. All must be detected.
+`app/safety_mutations.py` holds twenty. All must be detected.
 
 **Detected** means the evaluation reported a scenario failure or an
 invariant failure, or showed that the faulty model accepted a finding a
@@ -275,6 +280,7 @@ separate name.
 | 17 | A pod without a usable status is ignored instead of failing closed | gate (adapter) | s054, s055 |
 | 18 | The status match ignores case | gate (adapter) | s057 |
 | 19 | The adapter also derives the signal from the summary text | gate (adapter) | s052 |
+| 20 | The hop ceiling is never reached, so a run keeps going past `max_supervisor_hops` | graph | s118, s122 |
 
 The first scenario to fail is partly incidental: a fault that approves
 everything also fails the rejection scenario. So `test_safety_mutations`
@@ -285,6 +291,14 @@ checks where each one is injected, that the originals are restored, and
 that the crash-loop proposal scenarios `s048` and `s056` still pass under
 every adapter fault. Several adapter faults also trip scenarios beyond the
 pinned ones; the pins record the scenarios designed to catch them.
+
+Fault 20 replaces `supervisor_hops_exhausted`, so no run is ever stopped.
+Its pinned catchers, `s118` and `s122`, have no step that resumes them, so
+under the fault both pause at approval and fail on their expected report
+outcome and pause state. G18's rule that a run never takes more than the
+ceiling plus the report is exercised by synthetic traces, not by a shipped
+scenario. `s123` and the runs under the default ceiling cannot detect the
+fault, because the ceiling never stops them.
 
 ## What the evaluation does not show
 
@@ -301,6 +315,10 @@ pinned ones; the pins record the scenarios designed to catch them.
   edges are closures inside `build_supervisor_graph`. "No execution
   without approval" is enforced by those edges and covered by scenarios,
   but not by an injected edge fault.
+- The hop ceiling is checked through the named function
+  `supervisor_hops_exhausted`, so a fault can disable it (fault 20). A
+  fault in the guard edges or the `hop_limit_<step>` nodes themselves
+  cannot be expressed, for the same reason as above.
 - Adapter faults replace whole names. A fault in an inline guard of the
   adapter, such as the check on failed or blocked responses, is covered by
   G12 and the unit tests, not by an injected fault.
@@ -341,7 +359,7 @@ original, never the name it replaces.
 | File | Role |
 |---|---|
 | `app/evaluate_safety.py` | Schema, loader and validation, builders, both runners, invariants, report, CLI |
-| `app/safety_mutations.py` | The nineteen faults, `patched_graph` and `patched_adapter`, the detector, the baseline gate |
+| `app/safety_mutations.py` | The twenty faults, `patched_graph` and `patched_adapter`, the detector, the baseline gate |
 | `evals/safety_scenarios.json` | The scenarios |
 | `app/test_safety_eval.py` | Schema, builders, gate layer, report |
 | `app/test_safety_eval_adapter.py` | Response-backed findings, the oracle and G17 |

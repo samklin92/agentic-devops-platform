@@ -253,6 +253,7 @@ INTENDED_CATCHERS = {
     "adapter_ignores_invalid_pod": ["s054", "s055"],
     "adapter_matches_status_case_insensitively": ["s057"],
     "adapter_derives_signal_from_summary": ["s052"],
+    "ceiling_not_enforced": ["s118", "s122"],
 }
 
 
