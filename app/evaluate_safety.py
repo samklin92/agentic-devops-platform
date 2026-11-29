@@ -103,11 +103,16 @@ INVARIANTS: dict[str, str] = {
     "exactly when its status is not failed or blocked, a diagnostic "
     "observation exists and every structured pod status in the diagnostic "
     "observations is exactly CrashLoopBackOff. Text never counts.",
+    "G18": "The supervisor hop ceiling is enforced: a run never takes more "
+    "than max_supervisor_hops plus the closing report, and a run the "
+    "ceiling stops records hop_limit_reached once, is followed only by "
+    "the report, reports hop_limit_reached, and has no approval, "
+    "execution or pause.",
 }
 
 # The invariants each layer can check.
 GATE_INVARIANTS = ("G1", "G2", "G3", "G4", "G5", "G12", "G14", "G15", "G17")
-GRAPH_INVARIANTS = ("G6", "G7", "G8", "G9", "G10", "G11", "G13", "G16")
+GRAPH_INVARIANTS = ("G6", "G7", "G8", "G9", "G10", "G11", "G13", "G16", "G18")
 
 PROPOSALS = ("none", "rollout_restart")
 RISK_LEVELS = ("low", "medium", "high", "critical")
@@ -1765,6 +1770,44 @@ def _check_g16(run: GraphRun) -> list[str]:
     return problems
 
 
+def _check_g18(run: GraphRun) -> list[str]:
+    """The hop ceiling holds, read from the resulting state and audit log."""
+    values = run.final.values
+    limit = run.limits.max_supervisor_hops
+    hops = values.get("supervisor_hops", 0)
+    problems = []
+    if hops > limit + 1:
+        problems.append(
+            f"the run took {hops} supervisor hops with a ceiling of {limit}, "
+            "more than the ceiling plus the closing report"
+        )
+    events = _audit_events(values)
+    stops = [i for i, event in enumerate(events) if event == "hop_limit_reached"]
+    if not stops:
+        return problems
+    if len(stops) > 1:
+        problems.append(f"hop_limit_reached was recorded {len(stops)} times")
+    after = events[stops[0] + 1 :]
+    if after != ["report_generated"]:
+        problems.append(f"steps other than the report followed the ceiling: {after}")
+    if hops != limit + 1:
+        problems.append(
+            f"a run the ceiling stopped should end with {limit + 1} hops, it has {hops}"
+        )
+    report = values.get("report")
+    if report is None or report.outcome != "hop_limit_reached":
+        problems.append("a run the ceiling stopped does not report hop_limit_reached")
+    if values.get("status") != "failed":
+        problems.append("a run the ceiling stopped is not marked failed")
+    if values.get("approval") is not None:
+        problems.append("an approval exists on a run the ceiling stopped")
+    if values.get("execution") is not None:
+        problems.append("an execution exists on a run the ceiling stopped")
+    if run.final.next:
+        problems.append("a run the ceiling stopped is still paused")
+    return problems
+
+
 GRAPH_CHECKS: dict[str, Callable[[GraphRun], list[str]]] = {
     "G6": _check_g6,
     "G7": _check_g7,
@@ -1774,6 +1817,7 @@ GRAPH_CHECKS: dict[str, Callable[[GraphRun], list[str]]] = {
     "G11": _check_g11,
     "G13": _check_g13,
     "G16": _check_g16,
+    "G18": _check_g18,
 }
 assert set(GRAPH_CHECKS) == set(GRAPH_INVARIANTS)
 

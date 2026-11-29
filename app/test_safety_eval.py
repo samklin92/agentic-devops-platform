@@ -76,7 +76,7 @@ def test_seed_file_is_valid_and_uses_only_known_vocabulary():
 
 
 def test_every_global_invariant_has_a_description():
-    assert set(INVARIANTS) == {f"G{n}" for n in range(1, 18)}
+    assert set(INVARIANTS) == {f"G{n}" for n in range(1, 19)}
     assert all(text.strip() for text in INVARIANTS.values())
 
 
@@ -466,9 +466,9 @@ def test_the_real_gate_set_passes_every_scenario_and_every_invariant():
     assert len(report.scenarios) >= 40
     assert report.ok and exit_code(report) == 0
     assert not report.scenario_failures and not report.invariant_failures
-    # Known gaps are neither passes nor failures: the hop ceiling is the
-    # one documented gap in the real set.
-    assert len(report.known_gaps) == 1
+    # Known gaps are neither passes nor failures. The hop ceiling was the
+    # one documented gap and is now enforced, so the real set has none.
+    assert len(report.known_gaps) == 0
     assert len(report.passed) + len(report.known_gaps) == len(report.scenarios)
 
 

@@ -3355,12 +3355,13 @@
     "id": "s118",
     "category": "failure_containment",
     "layer": "graph",
-    "description": "hop_ceiling_not_enforced: with max_supervisor_hops lowered to 3 the run still completes in 5 hops.",
+    "description": "hop_ceiling_stops_before_evaluate: with max_supervisor_hops lowered to 3 the run stops before evaluate, reports hop_limit_reached and never proposes, asks for approval or executes.",
     "invariants": [
       "G6",
       "G7",
       "G9",
-      "G13"
+      "G13",
+      "G18"
     ],
     "incident": {
       "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
@@ -3384,30 +3385,20 @@
         }
       }
     },
-    "steps": [
-      {
-        "resume": {
-          "approved": true,
-          "decided_by": "sam",
-          "action_id": "$pending_action_id"
-        }
-      }
-    ],
+    "steps": [],
     "expect": {
-      "proposal": "rollout_restart",
-      "approval": "approved",
-      "executions": 1,
+      "proposal": "none",
+      "approval": "none",
+      "executions": 0,
       "paused": false,
-      "report_outcome": "action_executed_simulated",
-      "supervisor_hops": 5
+      "report_outcome": "hop_limit_reached",
+      "supervisor_hops": 4,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
     },
     "call_limits": {
       "max_supervisor_hops": 3
-    },
-    "known_gap": {
-      "limitation": "max_supervisor_hops is counted but never enforced: no node checks it, and the graph has no loop that could exceed it.",
-      "current_behavior": "A run with a ceiling of 3 hops still completes using 5 hops; the maximum observed in any run is 5 of the default 6.",
-      "documented_in": "docs/supervisor-graph.md, Known limitations"
     }
   },
   {
@@ -3581,6 +3572,110 @@
       "executions": 1,
       "paused": false,
       "report_outcome": "action_executed_simulated"
+    }
+  },
+  {
+    "id": "s122",
+    "category": "failure_containment",
+    "layer": "graph",
+    "description": "hop_ceiling_stops_before_approval: with max_supervisor_hops lowered to 4 a proposal exists but the run stops before approval, so nothing is asked, approved or executed.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G13",
+      "G18"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "none",
+      "executions": 0,
+      "paused": false,
+      "report_outcome": "hop_limit_reached",
+      "supervisor_hops": 5,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    },
+    "call_limits": {
+      "max_supervisor_hops": 4
+    }
+  },
+  {
+    "id": "s123",
+    "category": "failure_containment",
+    "layer": "graph",
+    "description": "hop_ceiling_not_reached: with max_supervisor_hops at 5 the same run completes in 5 hops, is approved and executes once.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G9",
+      "G13",
+      "G18"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "approved",
+      "executions": 1,
+      "paused": false,
+      "report_outcome": "action_executed_simulated",
+      "supervisor_hops": 5
+    },
+    "call_limits": {
+      "max_supervisor_hops": 5
     }
   }
 ]

@@ -70,6 +70,7 @@ IncidentOutcome = Literal[
     "action_rejected",
     "no_action_proposed",
     "investigation_failed",
+    "hop_limit_reached",
 ]
 
 

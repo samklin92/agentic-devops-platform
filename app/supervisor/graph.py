@@ -6,6 +6,12 @@ approval, execute and report. Correlation is a Supervisor step. It records
 how findings relate and never decides, changes or authorizes an action:
 the proposal gate (`propose_action`) alone decides eligibility, and a
 human approves.
+
+The supervisor hop ceiling (`CallLimits.max_supervisor_hops`) is checked
+before every step that decides something. When it is reached the run goes
+to a `hop_limit_<step>` node, which records `hop_limit_reached` and adds no
+hop, and then to the report, which always runs. Nothing after the ceiling
+asks for approval or executes.
 """
 
 from collections.abc import Mapping
@@ -14,7 +20,11 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from app.state.graph_state import PlatformState, check_call_budget
+from app.state.graph_state import (
+    PlatformState,
+    check_call_budget,
+    supervisor_hops_exhausted,
+)
 from app.state.models import (
     ApprovalRecord,
     AuditEntry,
@@ -33,6 +43,10 @@ from app.supervisor.routing import route_incident
 from app.usage import track_usage
 
 MAX_REPORT_CHARS = 800
+HOP_LIMIT_EVENT = "hop_limit_reached"
+# The steps the hop ceiling can stop a run before. Each has a node of its own,
+# so the audit entry can name exactly the step that did not run.
+GUARDED_STEPS = ("route", "investigate", "correlate", "evaluate", "approval")
 
 
 def audit(
@@ -121,6 +135,19 @@ def _digest(findings: list[Finding]) -> str:
     return text
 
 
+def _guarded(step: str, state: PlatformState) -> str:
+    """The next node: the step itself, or the hop-limit node that stops before it."""
+    return f"hop_limit_{step}" if supervisor_hops_exhausted(state) else step
+
+
+def _hop_limit_entry(state: PlatformState) -> AuditEntry | None:
+    """The audit entry of a run the hop ceiling stopped, if there is one."""
+    for entry in state["audit_log"]:
+        if entry.event == HOP_LIMIT_EVENT:
+            return entry
+    return None
+
+
 def build_supervisor_graph(
     investigators: Mapping[SpecialistName, Investigator],
     checkpointer: Any = None,
@@ -155,7 +182,33 @@ def build_supervisor_graph(
         }
 
     def after_route(state: PlatformState) -> str:
-        return "investigate" if state["routing"] is not None else "report"
+        if state["routing"] is None:
+            return "report"
+        return _guarded("investigate", state)
+
+    def before(step: str):
+        def edge(state: PlatformState) -> str:
+            return _guarded(step, state)
+
+        return edge
+
+    def hop_limit_node(step: str):
+        def node(state: PlatformState) -> dict:
+            # Adds no hop: only the report may take the count past the ceiling.
+            used = state["supervisor_hops"]
+            limit = state["limits"].max_supervisor_hops
+            return {
+                "audit_log": [
+                    audit(
+                        state,
+                        "supervisor",
+                        HOP_LIMIT_EVENT,
+                        f"stopped before {step}: {used} of {limit} hops used",
+                    )
+                ]
+            }
+
+        return node
 
     def investigate(state: PlatformState) -> dict:
         incident = state["incident"]
@@ -263,7 +316,9 @@ def build_supervisor_graph(
         }
 
     def after_evaluate(state: PlatformState) -> str:
-        return "approval" if state["proposed_action"] is not None else "report"
+        if state["proposed_action"] is None:
+            return "report"
+        return _guarded("approval", state)
 
     def approval(state: PlatformState) -> dict:
         action = state["proposed_action"]
@@ -324,7 +379,16 @@ def build_supervisor_graph(
         approval_record = state["approval"]
         clause = _correlation_clause(current_correlations(state), findings)
 
-        if state["routing"] is None:
+        stopped = _hop_limit_entry(state)
+        if stopped is not None:
+            outcome = "hop_limit_reached"
+            summary = (
+                f"The supervisor hop ceiling stopped the run ({stopped.detail}); "
+                "no further step ran and human review is needed."
+            )
+            if findings:
+                summary += f" Findings: {_digest(findings)}{clause}"
+        elif state["routing"] is None:
             outcome = "no_action_proposed"
             summary = (
                 "No specialist applies to this incident; "
@@ -365,7 +429,11 @@ def build_supervisor_graph(
         )
         return {
             "report": final,
-            "status": "failed" if outcome == "investigation_failed" else "completed",
+            "status": (
+                "failed"
+                if outcome in ("investigation_failed", "hop_limit_reached")
+                else "completed"
+            ),
             "supervisor_hops": 1,
             "audit_log": [audit(state, "supervisor", "report_generated", outcome)],
         }
@@ -383,15 +451,30 @@ def build_supervisor_graph(
     ]:
         builder.add_node(name, node)
 
+    for step in GUARDED_STEPS:
+        builder.add_node(f"hop_limit_{step}", hop_limit_node(step))
+        builder.add_edge(f"hop_limit_{step}", "report")
+
+    def stop_map(step: str) -> dict[str, str]:
+        return {step: step, f"hop_limit_{step}": f"hop_limit_{step}"}
+
     builder.add_edge(START, "receive_alert")
-    builder.add_edge("receive_alert", "route")
+    builder.add_conditional_edges("receive_alert", before("route"), stop_map("route"))
     builder.add_conditional_edges(
-        "route", after_route, {"investigate": "investigate", "report": "report"}
+        "route",
+        after_route,
+        {**stop_map("investigate"), "report": "report"},
     )
-    builder.add_edge("investigate", "correlate")
-    builder.add_edge("correlate", "evaluate")
     builder.add_conditional_edges(
-        "evaluate", after_evaluate, {"approval": "approval", "report": "report"}
+        "investigate", before("correlate"), stop_map("correlate")
+    )
+    builder.add_conditional_edges(
+        "correlate", before("evaluate"), stop_map("evaluate")
+    )
+    builder.add_conditional_edges(
+        "evaluate",
+        after_evaluate,
+        {**stop_map("approval"), "report": "report"},
     )
     builder.add_conditional_edges(
         "approval", after_approval, {"execute": "execute", "report": "report"}

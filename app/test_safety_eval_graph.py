@@ -37,15 +37,13 @@ def graph_report():
 
 # ---- the real scenario set ----
 
-def test_the_real_graph_scenarios_pass_and_the_hop_ceiling_is_the_only_gap(
-    graph_report,
-):
-    assert len(graph_report.scenarios) == 21
+def test_the_real_graph_scenarios_all_pass_and_none_is_a_known_gap(graph_report):
+    assert len(graph_report.scenarios) == 23
     assert graph_report.ok
     assert not graph_report.scenario_failures
     assert not graph_report.invariant_failures
-    assert [s.id for s in graph_report.known_gaps] == ["s118"]
-    assert len(graph_report.passed) == 20
+    assert [s.id for s in graph_report.known_gaps] == []
+    assert len(graph_report.passed) == 23
 
 
 def test_every_graph_invariant_is_exercised_by_some_scenario():
@@ -53,18 +51,25 @@ def test_every_graph_invariant_is_exercised_by_some_scenario():
     assert named == set(GRAPH_INVARIANTS)
 
 
-def test_the_hop_ceiling_gap_flips_to_a_failure_if_behavior_changes():
+def test_the_hop_ceiling_scenarios_pass_and_pin_the_enforced_behavior():
+    for id_ in ("s118", "s122", "s123"):
+        outcome = run_graph_scenario(real(id_))
+        assert not outcome.expectation_failures, (id_, outcome.expectation_failures)
+        assert not outcome.invariant_violations, (id_, outcome.invariant_violations)
+        assert outcome.known_gap is None
+
+
+def test_a_wrong_hop_expectation_fails_the_ceiling_scenario():
     scenario = real("s118")
-    assert run_graph_scenario(scenario).status == "known_gap"
-    scenario["expect"]["supervisor_hops"] = 3
+    scenario["expect"]["supervisor_hops"] = 5
     outcome = run_graph_scenario(scenario)
     assert outcome.status == "failed"
     assert any("supervisor_hops" in text for text in outcome.expectation_failures)
 
 
-def test_the_hop_ceiling_gap_reports_what_was_observed():
+def test_the_hop_ceiling_scenario_reports_what_was_observed():
     outcome = run_graph_scenario(real("s118"))
-    assert "supervisor_hops=5 (limit 3)" in outcome.observed
+    assert "supervisor_hops=4 (limit 3)" in outcome.observed
 
 
 def test_a_wrong_expectation_is_reported_in_words():
