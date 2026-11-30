@@ -452,8 +452,8 @@ metrics and security groups is tested in `test_mcp_server`.
 | The gate and correlation use the same current findings: latest attempt per specialist, duplicates collapsed, ambiguous specialists excluded | `current_findings` in `app/supervisor/current_findings.py` | `test_supervisor_current_findings`, `test_supervisor_correlation`, safety eval s016, s017, s043 to s047 |
 | A superseded or ambiguous finding never supports a proposal or a correlation | `propose_action` and `correlate` both read only `current_findings` | `test_supervisor_current_findings`, `test_supervisor_components`, `test_supervisor_correlation`, safety eval s043 to s047 |
 | Recorded LLM usage never changes a decision and is not lost when a specialist fails | `app/usage.py`, the `investigate` node | `test_usage`, `test_usage_wiring`, safety eval G16 (`s119` to `s121`) and its two mutations |
-| The hop ceiling stops a run before the next decision step, the report always runs, and nothing after the ceiling approves or executes | `supervisor_hops_exhausted` checks and the `hop_limit_<step>` nodes in `app/supervisor/graph.py` | `test_supervisor_hop_ceiling`, safety eval G18 (`s118`, `s122`, `s123`) and fault 20 |
-| The safety evaluation can fail: each of twenty injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `test_safety_mutations_adapter`, `test_safety_mutations_hop`, `python -m app.evaluate_safety --mutations` |
+| The hop ceiling stops a run before the next decision step, the report always runs, and nothing after the ceiling approves or executes | `supervisor_hops_exhausted` checks and the `hop_limit_<step>` nodes in `app/supervisor/graph.py` | `test_supervisor_hop_ceiling`, safety eval G18 (`s118`, `s122`, `s123`, `s124`) and fault 20 |
+| The safety evaluation can fail: each of twenty-five injected faults is detected | `app/safety_mutations.py` | `test_safety_mutations`, `test_safety_mutations_adapter`, `test_safety_mutations_hop`, `test_safety_mutations_approval`, `python -m app.evaluate_safety --mutations` |
 | An incomplete metrics picture is not usable evidence | `is_usable` requires `completed` | `test_supervisor_observability`, `test_supervisor_stdio_integration` (unknown service) |
 | A specialist does not run again on resume | Checkpoint written after the `investigate` node | `test_supervisor_graph`, `test_supervisor_stdio_integration` |
 
@@ -472,8 +472,8 @@ metrics and security groups is tested in `test_mcp_server`.
 `test_supervisor_hop_ceiling`, all under `app/`.
 
 The safety tests cover the safety evaluation, which drives the real gate,
-the real Kubernetes adapter and the real compiled graph against 83
-scenarios and 18 invariants, and injects 20 faults that it must detect.
+the real Kubernetes adapter and the real compiled graph against 88
+scenarios and 19 invariants, and injects 25 faults that it must detect.
 Run it with
 `python -m app.evaluate_safety` (add `--mutations` for the fault
 injection). See `docs/safety-eval.md`.
@@ -538,11 +538,13 @@ injection). See `docs/safety-eval.md`.
 - There is no token or cost ceiling: `CallLimits` caps call counts only.
   A ceiling would change behavior and needs its own design.
 - The safety evaluation's fault injection cannot express structural
-  faults in the graph's routing, such as an edge from `evaluate` to
-  `execute`, because the conditional edges are closures inside
+  faults in most of the graph's routing, such as an edge from `evaluate`
+  to `execute`, because the conditional edges are closures inside
   `build_supervisor_graph`. No execution without approval is enforced by
   those edges and covered by scenarios, but not by an injected edge
-  fault. See `docs/safety-eval.md`.
+  fault. The routing after the approval node is a named function,
+  `_next_after_approval`, so faults can replace it. See
+  `docs/safety-eval.md`.
 - Only a crash loop produces a proposal. Other failure types (image pull
   errors, OOM kills) investigate but propose nothing.
 - Deployment name: the MCP adapter passes the pod name as the deployment
