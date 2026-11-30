@@ -20,7 +20,8 @@ executed.
 | `investigate` | Calls each selected specialist within its call budget | `correlate` |
 | `correlate` | Records how the findings relate (Supervisor step, counts as a hop) | `evaluate` |
 | `evaluate` | Builds a proposal from usable evidence, or none; adds correlation notes to an existing proposal | `approval`, or `report` if no proposal |
-| `approval` | Pauses with `interrupt()`; records the human decision | `execute` if approved, otherwise `report` |
+| `approval` | Pauses with `interrupt()`; records the human decision, or an invalid attempt | `execute` if approved, `report` if rejected, `approval` again after an invalid decision, `approval_attempts_exhausted` once the attempt limit is reached |
+| `approval_attempts_exhausted` | Records that the approval was abandoned (adds no hop) | `report` |
 | `execute` | Simulated execution only | `report` |
 | `report` | Final `IncidentReport` and status | End |
 
@@ -28,7 +29,9 @@ Report outcomes: `action_executed_simulated`, `action_rejected`,
 `no_action_proposed` (nothing routed, or evidence gathered but no
 remediation applies), `investigation_failed` (status `failed`) and
 `hop_limit_reached` (status `failed`: the supervisor hop ceiling stopped
-the run before a step; see "Hop ceiling" below).
+the run before a step; see "Hop ceiling" below) and
+`approval_attempts_exhausted` (status `failed`: too many invalid approval
+decisions; see "Approval" below).
 
 ## Hop ceiling
 
@@ -204,11 +207,42 @@ including its `action_id`. The resume value must be a dict with a
 boolean `approved`, a non-empty `decided_by` and an `action_id` that is
 exactly the pending action's ID (`parse_decision(raw,
 pending_action_id)`). A missing, blank, non-string or different
-`action_id` raises an error, as does anything else malformed, so a
+`action_id`, or anything else malformed, is an invalid decision, so a
 decision can never count as approval of an action it was not made for.
 Matching is exact: no trimming, case folding or type coercion, and the
 error messages echo neither ID. The payload also lists the action's
 correlations, so the approver sees how the evidence relates.
+
+An invalid decision does not raise. `parse_decision` raises
+`DecisionRejected` (a `ValueError`) with a `code` from a closed set
+(`not_a_dict`, `approved_not_bool`, `decided_by_missing`,
+`action_id_missing`, `action_id_mismatch`). The `approval` node catches
+only that exception and returns an `approval_attempt_rejected` audit
+entry (actor `supervisor`, detail `<code>, attempt n of max`), adds one to
+`approval_attempts` and records the code in `last_decision_rejection`.
+Nothing the caller supplied is recorded, including `decided_by`, which is
+unverified. A conditional edge then sends the run back to `approval`, which
+asks again for the same action: the payload gains `attempt`,
+`attempts_remaining` and `last_rejection` (the code only). Any other
+exception still raises and fails closed.
+
+The retry is a loop in the graph, not a loop inside the node, on purpose:
+a node's state changes are committed only when it returns, so attempts
+recorded inside one node run would not be checkpointed while the approval
+is pending, and would be lost if it were abandoned. Each attempt is its
+own node run, so its audit entry is durable immediately.
+
+`CallLimits.max_approval_attempts` (default 5) bounds invalid decisions.
+Attempts are counted in `approval_attempts`, apart from `supervisor_hops`:
+a rejected attempt is never a hop, and the loop edge is not hop-guarded.
+When the limit is reached the run goes to `approval_attempts_exhausted`
+and then `report` with outcome `approval_attempts_exhausted` and status
+`failed`. No approval is recorded (no human decided anything), nothing is
+executed, `approval_status` stays empty and the report keeps the proposed
+`action_id`. A thread that has reached this outcome is finished; a later
+decision cannot revive it. The attempt limit does not stop someone who may
+submit decisions from using up the attempts, so the Phase 2 API must also
+authorize decisions per incident and rate-limit them.
 
 ## LLM usage (`app/usage.py`)
 
@@ -392,8 +426,9 @@ metrics and security groups is tested in `test_mcp_server`.
 |---|---|---|
 | No proposal without usable evidence | `proposals.py` | `test_supervisor_components`, `test_supervisor_graph`, `test_supervisor_stdio_integration` (healthy and unknown pod) |
 | No execution without approval | Graph edges: `execute` is reachable only through `approval` | `test_supervisor_graph` (rejected path) |
-| Malformed approval fails closed | `parse_decision` | `test_supervisor_components`, `test_supervisor_graph` |
-| A decision applies only to the exact pending action: a missing, blank, non-string or different `action_id` fails closed, with no approval record, no execution and an unchanged audit log | `parse_decision(raw, pending_action_id)`, called by the `approval` node | `test_supervisor_components`, `test_supervisor_graph` (every bad-ID case, approve and reject) |
+| Malformed approval fails closed | `parse_decision`, `DecisionRejected` | `test_supervisor_components`, `test_supervisor_graph` |
+| A decision applies only to the exact pending action: a missing, blank, non-string or different `action_id` fails closed, with no approval record and no execution; the attempt is recorded in the audit log and the approval is asked for again | `parse_decision(raw, pending_action_id)`, called by the `approval` node | `test_supervisor_components`, `test_supervisor_graph` (every bad-ID case, approve and reject), safety scenarios s103 to s111 |
+| Invalid decisions are bounded, recorded without the supplied values, and never hops; exhaustion fails closed | `approval` node, `after_approval`, `approval_attempts_exhausted` node, `CallLimits.max_approval_attempts` | `test_supervisor_graph` (retry, exhaustion, limit, hops and no-echo tests) |
 | Execution is simulated only | `ExecutionRecord.simulated` is `Literal[True]` | `test_state_models` |
 | Kubernetes agent gets only allowlisted read-only tools | `validate_tool_allowlist` | `test_supervisor_kubernetes_integration` |
 | A specialist failure does not crash the incident | `investigate` node | `test_supervisor_graph`, `test_supervisor_kubernetes_integration`, `test_supervisor_stdio_integration` |
@@ -488,16 +523,10 @@ injection). See `docs/safety-eval.md`.
   attempt is clean. Phase 1 cannot produce this, because there is no
   re-investigation loop. The Phase 2 retry loop must write each new
   finding with a unique ID and an increased attempt number.
-- A rejected approval decision (malformed, or bound to a different
-  action) raises out of `invoke` and writes no audit entry, because the
-  node fails before it returns any state. LangGraph also keeps the
-  failed resume value against the pending interrupt, so a later valid
-  resume replays the bad one and raises again: the approval is stuck,
-  but it fails closed and nothing is approved or executed
-  (`test_supervisor_graph` characterizes this). The Phase 2 API layer
-  must validate every decision with `parse_decision` before it resumes
-  the graph, and log rejected attempts itself. A bounded re-interrupt
-  loop that records each rejected attempt is an option to revisit then.
+- Two clients resuming the same thread at once are not coordinated by the
+  graph. The Phase 2 API needs a per-thread lock or a checkpoint-version
+  check, plus authorization to decide on the specific incident and rate
+  limiting; knowing a thread ID must not grant approval authority.
 - No specialist in the Supervisor path calls a model yet, so usage
   recording is exercised by tests, by scripted evaluation scenarios and by
   the two RAG call sites when they run inside a collector. A model call

@@ -159,8 +159,14 @@ def test_malformed_approval_payload_does_not_approve(db_path):
     investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
     run(db_path, investigators, new_platform_state(make_incident()))
 
-    with pytest.raises(ValueError):
-        resume(db_path, investigators, {"approved": "yes", "decided_by": "sam"})
+    resume(db_path, investigators, {"approved": "yes", "decided_by": "sam"})
+
+    after = pending_snapshot(db_path, investigators)
+    assert after.next == ("approval",)
+    assert after.values["approval"] is None
+    assert after.values["execution"] is None
+    assert after.values["approval_attempts"] == 1
+    assert after.values["last_decision_rejection"] == "approved_not_bool"
 
 
 def test_out_of_scope_incident_is_escalated_without_a_pause(db_path):
@@ -581,15 +587,29 @@ def pending_snapshot(db_path, investigators):
         connection.close()
 
 
+EXPECTED_CODE = {
+    "missing": "action_id_missing",
+    "none": "action_id_missing",
+    "integer": "action_id_missing",
+    "blank": "action_id_missing",
+    "whitespace": "action_id_missing",
+    "wrong": "action_id_mismatch",
+    "padded": "action_id_mismatch",
+    "suffixed": "action_id_mismatch",
+    "other_proposal": "action_id_mismatch",
+}
+
+
 @pytest.mark.parametrize("approved", [True, False])
 @pytest.mark.parametrize("case", BAD_ID_CASES)
-def test_a_decision_not_bound_to_the_pending_action_fails_closed(
+def test_a_decision_not_bound_to_the_pending_action_is_recorded_and_asked_again(
     db_path, tmp_path, case, approved
 ):
     investigator = FakeInvestigator(crash_loop_finding())
     investigators = {"kubernetes": investigator}
     _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
     pending_id = snapshot.values["proposed_action"].action_id
+    hops_before = snapshot.values["supervisor_hops"]
     # A real action_id that belongs to a different proposal.
     _, other = run(
         tmp_path / "other.db",
@@ -601,70 +621,207 @@ def test_a_decision_not_bound_to_the_pending_action_fails_closed(
     audit_before = events(snapshot.values)
 
     decision = bad_decisions(pending_id, other_id, approved)[case]
-    with pytest.raises(ValueError):
-        resume(db_path, investigators, decision, bind=False)
+    resume(db_path, investigators, decision, bind=False)  # must not raise
 
     after = pending_snapshot(db_path, investigators)
+    code = EXPECTED_CODE[case]
     assert after.next == ("approval",)
     assert after.values.get("approval") is None
     assert after.values.get("execution") is None
-    assert events(after.values) == audit_before
+    assert events(after.values) == audit_before + ["approval_attempt_rejected"]
+    entry = after.values["audit_log"][-1]
+    assert entry.actor == "supervisor"
+    assert entry.detail == f"{code}, attempt 1 of 5"
+    assert after.values["approval_attempts"] == 1
+    assert after.values["last_decision_rejection"] == code
+    assert after.values["supervisor_hops"] == hops_before
     assert investigator.calls == 1
+    # The approval is asked for again, for the same action.
+    payload = pause_payload(after)
+    assert payload["action_id"] == pending_id
+    assert payload["attempt"] == 2
+    assert payload["attempts_remaining"] == 4
+    assert payload["last_rejection"] == code
 
 
-def test_a_bad_resume_leaves_the_thread_replaying_it_and_nothing_runs(db_path):
-    """Known limitation, documented in docs/supervisor-graph.md.
+def test_the_first_approval_request_reports_a_fresh_budget(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
 
-    LangGraph keeps the failed resume value against the pending interrupt,
-    so a later valid resume replays the bad one and raises again. Nothing
-    is approved or executed either way (fail closed), but the approval is
-    stuck. The Phase 2 API layer must therefore validate with
-    parse_decision before it resumes the graph. If the second resume ever
-    succeeds, LangGraph's behavior changed: that is not a safety
-    regression, so update the documentation and this test.
-    """
+    payload = pause_payload(snapshot)
+
+    assert payload["attempt"] == 1
+    assert payload["attempts_remaining"] == 5
+    assert payload["last_rejection"] is None
+
+
+def test_a_valid_decision_after_a_rejected_one_still_works(db_path):
     investigator = FakeInvestigator(crash_loop_finding())
     investigators = {"kubernetes": investigator}
-    _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
-    audit_before = events(snapshot.values)
+    clean_db = db_path + ".clean"
+    run(clean_db, investigators, new_platform_state(make_incident()))
+    clean = resume(clean_db, investigators, {"approved": True, "decided_by": "sam"})
+    run(db_path, investigators, new_platform_state(make_incident()))
 
-    with pytest.raises(ValueError):
-        resume(
-            db_path,
-            investigators,
-            {"approved": True, "decided_by": "sam", "action_id": "wrong"},
-            bind=False,
-        )
-    with pytest.raises(ValueError):
-        resume(db_path, investigators, {"approved": True, "decided_by": "sam"})
-
-    after = pending_snapshot(db_path, investigators)
-    assert after.next == ("approval",)
-    assert after.values.get("approval") is None
-    assert after.values.get("execution") is None
-    assert events(after.values) == audit_before
-    assert investigator.calls == 1
-
-
-def test_validating_before_resuming_keeps_the_approval_available(db_path):
-    """The Phase 2 pattern: reject a bad decision before any resume."""
-    from app.supervisor.graph import parse_decision
-
-    investigator = FakeInvestigator(crash_loop_finding())
-    investigators = {"kubernetes": investigator}
-    _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
-    pending_id = snapshot.values["proposed_action"].action_id
-
-    bad = {"approved": True, "decided_by": "sam", "action_id": "wrong"}
-    with pytest.raises(ValueError):
-        parse_decision(bad, pending_id)  # the API layer stops here; no resume
-
+    resume(
+        db_path,
+        investigators,
+        {"approved": True, "decided_by": "sam", "action_id": "wrong"},
+        bind=False,
+    )
     final = resume(db_path, investigators, {"approved": True, "decided_by": "sam"})
 
     assert final["approval"].status == "approved"
     assert final["approval"].action_id == final["proposed_action"].action_id
     assert final["execution"].simulated is True
-    assert final["execution"].action_id == final["proposed_action"].action_id
+    assert final["report"].outcome == "action_executed_simulated"
+    assert events(final).count("approval_attempt_rejected") == 1
     assert events(final).count("approval_granted") == 1
     assert events(final).count("execution_simulated") == 1
+    assert final["approval_attempts"] == 1
+    # Rejected attempts are never supervisor hops.
+    assert final["supervisor_hops"] == clean["supervisor_hops"]
+    assert investigator.calls == 2  # one per run; none added by the retry
+
+
+def test_a_human_rejection_after_a_rejected_attempt_is_recorded_as_one(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    run(db_path, investigators, new_platform_state(make_incident()))
+
+    resume(db_path, investigators, {"approved": "maybe", "decided_by": "sam"})
+    final = resume(
+        db_path, investigators, {"approved": False, "decided_by": "sam", "reason": "Wait"}
+    )
+
+    assert final["approval"].status == "rejected"
+    assert final["execution"] is None
+    assert final["report"].outcome == "action_rejected"
+    assert events(final).count("approval_attempt_rejected") == 1
+    assert events(final).count("approval_rejected") == 1
+
+
+def test_the_fifth_invalid_decision_exhausts_the_approval(db_path):
+    investigator = FakeInvestigator(crash_loop_finding())
+    investigators = {"kubernetes": investigator}
+    _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
+    action_id = snapshot.values["proposed_action"].action_id
+
+    for number in range(1, 5):
+        resume(db_path, investigators, {"approved": "yes", "decided_by": "sam"})
+        pending = pending_snapshot(db_path, investigators)
+        assert pending.next == ("approval",)
+        assert pending.values["approval_attempts"] == number
+        payload = pause_payload(pending)
+        assert payload["attempt"] == number + 1
+        assert payload["attempts_remaining"] == 5 - number
+        assert payload["action_id"] == action_id
+
+    final = resume(db_path, investigators, {"approved": "yes", "decided_by": "sam"})
+
+    after = pending_snapshot(db_path, investigators)
+    assert after.next == ()
+    assert final["approval"] is None
+    assert final["execution"] is None
+    assert final["status"] == "failed"
+    assert final["approval_attempts"] == 5
+    report = final["report"]
+    assert report.outcome == "approval_attempts_exhausted"
+    assert report.approval_status is None
+    assert report.action_id == action_id
+    assert events(final).count("approval_attempt_rejected") == 5
+    assert events(final)[-2:] == ["approval_attempts_exhausted", "report_generated"]
+    assert "approval_rejected" not in events(final)
+    assert "approval_granted" not in events(final)
+    assert "execution_simulated" not in events(final)
+    assert "no approval was recorded" in report.summary
     assert investigator.calls == 1
+
+
+def test_the_attempt_limit_is_configurable(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    state = new_platform_state(
+        make_incident(), CallLimits(max_approval_attempts=1)
+    )
+    run(db_path, investigators, state)
+
+    final = resume(db_path, investigators, {"approved": 1, "decided_by": "sam"})
+
+    assert final["report"].outcome == "approval_attempts_exhausted"
+    assert final["approval"] is None
+    assert final["execution"] is None
+    assert final["approval_attempts"] == 1
+
+
+def test_rejected_attempts_are_never_supervisor_hops(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    _, snapshot = run(db_path, investigators, new_platform_state(make_incident()))
+    hops = snapshot.values["supervisor_hops"]
+
+    for _ in range(4):
+        resume(db_path, investigators, {"decided_by": "sam"})
+        assert pending_snapshot(db_path, investigators).values["supervisor_hops"] == hops
+
+    final = resume(db_path, investigators, {"decided_by": "sam"})
+    # Exhaustion adds no hop of its own; only the closing report counts.
+    assert final["supervisor_hops"] == hops + 1
+
+
+def test_a_rejected_attempt_never_records_what_the_caller_supplied(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    run(db_path, investigators, new_platform_state(make_incident()))
+
+    resume(
+        db_path,
+        investigators,
+        {
+            "approved": True,
+            "decided_by": "mallory-the-impostor",
+            "action_id": "forged-action-id",
+            "reason": "forged-reason",
+        },
+        bind=False,
+    )
+
+    after = pending_snapshot(db_path, investigators)
+    entry = after.values["audit_log"][-1]
+    assert entry.event == "approval_attempt_rejected"
+    recorded = " ".join(
+        [entry.actor, entry.event, entry.detail or "", after.values["last_decision_rejection"]]
+    )
+    for supplied in ("mallory", "forged-action-id", "forged-reason"):
+        assert supplied not in recorded
+
+
+def test_an_exhausted_approval_cannot_be_revived_by_a_later_valid_decision(db_path):
+    investigators = {"kubernetes": FakeInvestigator(crash_loop_finding())}
+    run(db_path, investigators, new_platform_state(make_incident()))
+    for _ in range(5):
+        resume(db_path, investigators, {"decided_by": "sam"})
+
+    try:
+        resume(db_path, investigators, {"approved": True, "decided_by": "sam"})
+    except Exception:  # raising is as safe as ignoring it
+        pass
+
+    after = pending_snapshot(db_path, investigators)
+    assert after.next == ()
+    assert after.values["approval"] is None
+    assert after.values["execution"] is None
+    assert events(after.values).count("approval_granted") == 0
+    assert events(after.values).count("execution_simulated") == 0
+
+
+def test_attempt_helpers_tolerate_a_checkpoint_from_before_the_field():
+    from app.state.graph_state import approval_attempts_exhausted, approval_attempts_used
+
+    assert approval_attempts_used({}) == 0
+    limits = CallLimits(max_approval_attempts=2)
+    assert not approval_attempts_exhausted({"limits": limits})
+    assert not approval_attempts_exhausted({"limits": limits, "approval_attempts": 1})
+    assert approval_attempts_exhausted({"limits": limits, "approval_attempts": 2})
+
+
+def test_the_default_attempt_limit_is_five_and_must_be_positive():
+    assert CallLimits().max_approval_attempts == 5
+    with pytest.raises(ValueError):
+        CallLimits(max_approval_attempts=0)

@@ -12,6 +12,14 @@ before every step that decides something. When it is reached the run goes
 to a `hop_limit_<step>` node, which records `hop_limit_reached` and adds no
 hop, and then to the report, which always runs. Nothing after the ceiling
 asks for approval or executes.
+
+An invalid approval decision does not raise. The `approval` node records it
+(`approval_attempt_rejected`, with a reason code and never the payload),
+counts it in `approval_attempts` and asks again, as a loop in the graph:
+each attempt is its own node run, so its audit entry is checkpointed while
+the approval is still pending. After `CallLimits.max_approval_attempts`
+invalid decisions the run goes to `approval_attempts_exhausted` and then
+the report, with no approval and no execution. Attempts are never hops.
 """
 
 from collections.abc import Mapping
@@ -22,6 +30,8 @@ from langgraph.types import interrupt
 
 from app.state.graph_state import (
     PlatformState,
+    approval_attempts_exhausted,
+    approval_attempts_used,
     check_call_budget,
     supervisor_hops_exhausted,
 )
@@ -44,6 +54,8 @@ from app.usage import track_usage
 
 MAX_REPORT_CHARS = 800
 HOP_LIMIT_EVENT = "hop_limit_reached"
+APPROVAL_ATTEMPT_REJECTED_EVENT = "approval_attempt_rejected"
+APPROVAL_EXHAUSTED_EVENT = "approval_attempts_exhausted"
 # The steps the hop ceiling can stop a run before. Each has a node of its own,
 # so the audit entry can name exactly the step that did not run.
 GUARDED_STEPS = ("route", "investigate", "correlate", "evaluate", "approval")
@@ -179,6 +191,14 @@ def _hop_limit_entry(state: PlatformState) -> AuditEntry | None:
     """The audit entry of a run the hop ceiling stopped, if there is one."""
     for entry in state["audit_log"]:
         if entry.event == HOP_LIMIT_EVENT:
+            return entry
+    return None
+
+
+def _approval_exhausted_entry(state: PlatformState) -> AuditEntry | None:
+    """The audit entry of an approval abandoned after too many invalid decisions."""
+    for entry in state["audit_log"]:
+        if entry.event == APPROVAL_EXHAUSTED_EVENT:
             return entry
     return None
 
@@ -357,6 +377,8 @@ def build_supervisor_graph(
 
     def approval(state: PlatformState) -> dict:
         action = state["proposed_action"]
+        used = approval_attempts_used(state)
+        limit = state["limits"].max_approval_attempts
         # This node re-runs from the top on resume: no side effects before
         # interrupt().
         raw = interrupt({
@@ -374,10 +396,29 @@ def build_supervisor_graph(
                 }
                 for c in current_correlations(state)
             ],
+            "attempt": used + 1,
+            "attempts_remaining": max(limit - used, 0),
+            "last_rejection": state.get("last_decision_rejection"),
         })
-        # The decision must name this exact action; anything else raises
-        # here, before any record or audit entry exists (fails closed).
-        approved, decided_by, reason = parse_decision(raw, action.action_id)
+        # The decision must name this exact action. An invalid one is
+        # recorded and asked for again (see the module docstring); it can
+        # never create an approval or an execution. Only DecisionRejected is
+        # caught: any other failure still raises and fails closed.
+        try:
+            approved, decided_by, reason = parse_decision(raw, action.action_id)
+        except DecisionRejected as rejected:
+            return {
+                "approval_attempts": 1,
+                "last_decision_rejection": rejected.code,
+                "audit_log": [
+                    audit(
+                        state,
+                        "supervisor",
+                        APPROVAL_ATTEMPT_REJECTED_EVENT,
+                        f"{rejected.code}, attempt {used + 1} of {limit}",
+                    )
+                ],
+            }
         record = ApprovalRecord(
             action_id=action.action_id,
             status="approved" if approved else "rejected",
@@ -391,7 +432,28 @@ def build_supervisor_graph(
         }
 
     def after_approval(state: PlatformState) -> str:
-        return "execute" if state["approval"].status == "approved" else "report"
+        record = state["approval"]
+        if record is None:
+            # No valid decision yet: ask again, or give up. Never execute.
+            if approval_attempts_exhausted(state):
+                return "approval_attempts_exhausted"
+            return "approval"
+        return "execute" if record.status == "approved" else "report"
+
+    def approval_exhausted(state: PlatformState) -> dict:
+        # Adds no hop and records no approval: no human decided anything.
+        used = approval_attempts_used(state)
+        limit = state["limits"].max_approval_attempts
+        return {
+            "audit_log": [
+                audit(
+                    state,
+                    "supervisor",
+                    APPROVAL_EXHAUSTED_EVENT,
+                    f"{used} invalid decisions, limit {limit}",
+                )
+            ]
+        }
 
     def execute(state: PlatformState) -> dict:
         action = state["proposed_action"]
@@ -423,6 +485,14 @@ def build_supervisor_graph(
             )
             if findings:
                 summary += f" Findings: {_digest(findings)}{clause}"
+        elif _approval_exhausted_entry(state) is not None:
+            outcome = "approval_attempts_exhausted"
+            summary = (
+                "The approval was abandoned after too many invalid decisions "
+                f"({_approval_exhausted_entry(state).detail}); no approval was "
+                "recorded and nothing was executed. Human review is needed. "
+                f"Findings: {_digest(findings)}{clause}"
+            )
         elif state["routing"] is None:
             outcome = "no_action_proposed"
             summary = (
@@ -466,7 +536,12 @@ def build_supervisor_graph(
             "report": final,
             "status": (
                 "failed"
-                if outcome in ("investigation_failed", "hop_limit_reached")
+                if outcome
+                in (
+                    "investigation_failed",
+                    "hop_limit_reached",
+                    "approval_attempts_exhausted",
+                )
                 else "completed"
             ),
             "supervisor_hops": 1,
@@ -481,6 +556,7 @@ def build_supervisor_graph(
         ("correlate", correlate),
         ("evaluate", evaluate),
         ("approval", approval),
+        ("approval_attempts_exhausted", approval_exhausted),
         ("execute", execute),
         ("report", report),
     ]:
@@ -512,8 +588,16 @@ def build_supervisor_graph(
         {**stop_map("approval"), "report": "report"},
     )
     builder.add_conditional_edges(
-        "approval", after_approval, {"execute": "execute", "report": "report"}
+        "approval",
+        after_approval,
+        {
+            "execute": "execute",
+            "report": "report",
+            "approval": "approval",
+            "approval_attempts_exhausted": "approval_attempts_exhausted",
+        },
     )
+    builder.add_edge("approval_attempts_exhausted", "report")
     builder.add_edge("execute", "report")
     builder.add_edge("report", END)
     return builder.compile(checkpointer=checkpointer)

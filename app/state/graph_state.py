@@ -53,6 +53,9 @@ class PlatformState(TypedDict):
     # current findings every time, never accumulated, so a repeated
     # investigation cannot leave stale relationships behind.
     correlations: list[Correlation]
+    # The reason code of the latest rejected decision, shown again when the
+    # approval is re-requested. Written only by the approval node.
+    last_decision_rejection: str | None
 
     # Safe for specialists to write: reducers merge concurrent updates.
     findings: Annotated[list[Finding], operator.add]
@@ -60,6 +63,8 @@ class PlatformState(TypedDict):
     audit_log: Annotated[list[AuditEntry], operator.add]
     agent_call_counts: Annotated[dict[str, int], merge_counts]
     supervisor_hops: Annotated[int, operator.add]
+    # Invalid approval decisions so far. Counted apart from supervisor_hops.
+    approval_attempts: Annotated[int, operator.add]
 
 
 def new_platform_state(
@@ -82,6 +87,8 @@ def new_platform_state(
         "audit_log": [],
         "agent_call_counts": {},
         "supervisor_hops": 0,
+        "approval_attempts": 0,
+        "last_decision_rejection": None,
     }
 
 
@@ -103,6 +110,15 @@ def check_call_budget(state: PlatformState, agent_name: str) -> str | None:
 
 def supervisor_hops_exhausted(state: PlatformState) -> bool:
     return state["supervisor_hops"] >= state["limits"].max_supervisor_hops
+
+
+def approval_attempts_used(state: PlatformState) -> int:
+    """Invalid decisions so far. Tolerates a checkpoint from before the field."""
+    return state.get("approval_attempts") or 0
+
+
+def approval_attempts_exhausted(state: PlatformState) -> bool:
+    return approval_attempts_used(state) >= state["limits"].max_approval_attempts
 
 
 def summarize_usage(

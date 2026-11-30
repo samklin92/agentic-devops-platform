@@ -71,6 +71,7 @@ IncidentOutcome = Literal[
     "no_action_proposed",
     "investigation_failed",
     "hop_limit_reached",
+    "approval_attempts_exhausted",
 ]
 
 
@@ -252,6 +253,9 @@ class CallLimits(AgentContract):
     max_calls_per_agent: int = Field(default=5, ge=1)
     max_calls_per_incident: int = Field(default=15, ge=1)
     max_supervisor_hops: int = Field(default=6, ge=1)
+    # Invalid approval decisions tolerated before the approval is abandoned.
+    # Separate from the hop ceiling: a rejected attempt is never a hop.
+    max_approval_attempts: int = Field(default=5, ge=1)
 
 
 class AuditEntry(AgentContract):
