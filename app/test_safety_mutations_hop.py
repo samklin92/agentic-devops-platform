@@ -37,10 +37,10 @@ def test_the_replacement_never_reports_exhaustion():
 
 
 def test_the_fault_is_pinned_to_the_scenarios_that_stop_a_run():
-    assert INTENDED_CATCHERS[NAME] == ["s118", "s122"]
+    assert INTENDED_CATCHERS[NAME] == ["s118", "s122", "s124"]
 
 
-@pytest.mark.parametrize("sid", ["s118", "s122"])
+@pytest.mark.parametrize("sid", ["s118", "s122", "s124"])
 def test_each_pinned_scenario_detects_the_fault_on_its_own(scenarios, sid):
     outcome = run_mutation(mutation(), [scenario(scenarios, sid)])
     assert outcome.detected, outcome.detail
@@ -73,3 +73,19 @@ def test_the_check_is_restored_after_the_mutation_runs(scenarios):
     original = graph_state.supervisor_hops_exhausted
     run_mutation(mutation(), scenarios)
     assert graph_module.supervisor_hops_exhausted is original
+
+
+def test_an_approval_sent_to_a_stopped_run_reaches_the_ceiling_invariant(scenarios):
+    # Under the fault the run reaches approval, the decision is valid and
+    # bound, and the run finishes one hop past the ceiling plus its report.
+    # G18 reads that from the state, whatever the scenario expects.
+    with patched_graph(**mutation().graph()):
+        outcome = run_graph_scenario(scenario(scenarios, "s124"))
+    assert "G18" in {v.invariant for v in outcome.invariant_violations}
+    assert any("supervisor hops" in v.detail for v in outcome.invariant_violations)
+
+
+def test_the_real_graph_cannot_be_revived_by_the_same_decision(scenarios):
+    outcome = run_graph_scenario(scenario(scenarios, "s124"))
+    assert outcome.status == "passed", outcome
+

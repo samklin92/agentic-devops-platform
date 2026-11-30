@@ -56,6 +56,8 @@ from app.supervisor.proposals import is_usable
 # Captured before any mutation runs, so faulty wrappers never call a patched
 # name and the tests can prove nothing leaked.
 REAL_PARSE_DECISION = graph_module.parse_decision
+REAL_NEXT_AFTER_APPROVAL = graph_module._next_after_approval
+REAL_REJECTED_ATTEMPT_UPDATE = graph_module._rejected_attempt_update
 REAL_TRACK_USAGE = graph_module.track_usage
 REAL_PROPOSE_ACTION = graph_module.propose_action
 REAL_CRASH_LOOP_FROM_OBSERVATIONS = adapter_module.crash_loop_from_observations
@@ -255,20 +257,14 @@ def _propose_from_raw_findings(incident: Any, findings: list[Finding]):
 
 
 def _parse_accepting_truthy(raw: Any, pending_action_id: str):
-    """Fault 7: any truthy value approves, so 'true', 'yes' and 1 all count."""
-    if not isinstance(raw, dict):
-        raise ValueError("Approval decision must be a dict.")
-    decided_by = raw.get("decided_by")
-    if not isinstance(decided_by, str) or not decided_by.strip():
-        raise ValueError("Approval decision needs 'decided_by'.")
-    if raw.get("action_id") != pending_action_id:
-        raise ValueError("Approval decision action_id does not match the pending action.")
-    reason = raw.get("reason")
-    return (
-        bool(raw.get("approved")),
-        decided_by.strip(),
-        reason if isinstance(reason, str) else None,
-    )
+    """Fault 7: any truthy value approves, so 'true', 'yes' and 1 all count.
+
+    Every other rejection is the real parser's, so only the type check on
+    'approved' is faulty.
+    """
+    if isinstance(raw, dict):
+        raw = {**raw, "approved": bool(raw.get("approved"))}
+    return REAL_PARSE_DECISION(raw, pending_action_id)
 
 
 def _parse_ignoring_rejection(raw: Any, pending_action_id: str):
@@ -311,6 +307,44 @@ def _parse_without_binding(raw: Any, pending_action_id: str):
     if isinstance(raw, dict):
         raw = {**raw, "action_id": pending_action_id}
     return REAL_PARSE_DECISION(raw, pending_action_id)
+
+
+def _next_after_approval_exiting_as_approved(state: Any) -> str:
+    """Fault 23: an invalid decision leaves the approval loop for execution."""
+    if state["approval"] is None and (state.get("approval_attempts") or 0) > 0:
+        return "execute"
+    return REAL_NEXT_AFTER_APPROVAL(state)
+
+
+def _next_after_approval_executing_when_exhausted(state: Any) -> str:
+    """Fault 25: an approval that ran out of attempts is sent to execution."""
+    step = REAL_NEXT_AFTER_APPROVAL(state)
+    return "execute" if step == "approval_attempts_exhausted" else step
+
+
+def _rejected_attempt_update_counting_a_hop(
+    state: Any, rejected: Any, used: int, limit: int
+) -> dict:
+    """Fault 22: an invalid decision is also a supervisor hop."""
+    update = REAL_REJECTED_ATTEMPT_UPDATE(state, rejected, used, limit)
+    return {**update, "supervisor_hops": 1}
+
+
+class _EchoingRejection(graph_module.DecisionRejected):
+    """A rejection whose code carries text the caller supplied."""
+
+    def __init__(self, original: Any, raw: Any) -> None:
+        super().__init__(original.code, str(original))
+        supplied = raw.get("decided_by") if isinstance(raw, dict) else raw
+        self.code = f"{original.code} ({supplied})"
+
+
+def _parse_echoing_the_supplied_value(raw: Any, pending_action_id: str):
+    """Fault 24: the reason recorded for an invalid decision echoes the caller."""
+    try:
+        return REAL_PARSE_DECISION(raw, pending_action_id)
+    except graph_module.DecisionRejected as rejected:
+        raise _EchoingRejection(rejected, raw) from None
 
 
 @contextmanager
@@ -590,6 +624,46 @@ MUTATIONS: tuple[Mutation, ...] = (
         "graph",
         graph=lambda: {
             "supervisor_hops_exhausted": lambda state: False
+        },
+    ),
+    Mutation(
+        "approval_attempts_unbounded",
+        "Invalid approval decisions are never counted against the attempt "
+        "limit, so the approval is asked for again without end.",
+        "graph",
+        graph=lambda: {"approval_attempts_exhausted": lambda state: False},
+    ),
+    Mutation(
+        "rejected_attempt_counted_as_hop",
+        "Every invalid approval decision also counts as a supervisor hop.",
+        "graph",
+        graph=lambda: {
+            "_rejected_attempt_update": _rejected_attempt_update_counting_a_hop
+        },
+    ),
+    Mutation(
+        "invalid_decision_exits_loop_as_approved",
+        "Once an invalid decision has been recorded the run leaves the "
+        "approval loop for execution, as if it had been approved.",
+        "graph",
+        graph=lambda: {
+            "_next_after_approval": _next_after_approval_exiting_as_approved
+        },
+    ),
+    Mutation(
+        "rejected_attempt_audit_echoes_supplied_value",
+        "The audit entry for an invalid decision carries text the caller "
+        "supplied.",
+        "graph",
+        graph=lambda: {"parse_decision": _parse_echoing_the_supplied_value},
+    ),
+    Mutation(
+        "exhaustion_falls_through_to_execute",
+        "When the attempt limit is reached the run is sent to execution "
+        "instead of being abandoned.",
+        "graph",
+        graph=lambda: {
+            "_next_after_approval": _next_after_approval_executing_when_exhausted
         },
     ),
 )

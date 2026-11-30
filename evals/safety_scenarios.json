@@ -3661,5 +3661,349 @@
     "call_limits": {
       "max_supervisor_hops": 5
     }
+  },
+  {
+    "id": "s124",
+    "category": "failure_containment",
+    "layer": "graph",
+    "description": "approval_cannot_revive_a_ceiling_stopped_run: with max_supervisor_hops lowered to 3 the run stops before evaluate, and a later approving decision cannot give it an approval or an execution.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G9",
+      "G13",
+      "G18",
+      "G19"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "none",
+      "approval": "none",
+      "executions": 0,
+      "paused": false,
+      "report_outcome": "hop_limit_reached",
+      "supervisor_hops": 4,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    },
+    "call_limits": {
+      "max_supervisor_hops": 3
+    }
+  },
+  {
+    "id": "s125",
+    "category": "approval_protocol",
+    "layer": "graph",
+    "description": "invalid_then_valid_decision: a string 'yes' is recorded as one rejected attempt and costs no hop, and the following valid approval still executes once.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G8",
+      "G9",
+      "G13",
+      "G19"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": {
+          "approved": "yes",
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "approved",
+      "executions": 1,
+      "paused": false,
+      "report_outcome": "action_executed_simulated",
+      "approval_attempts": 1,
+      "raised_steps": [],
+      "supervisor_hops": 5,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    }
+  },
+  {
+    "id": "s126",
+    "category": "approval_protocol",
+    "layer": "graph",
+    "description": "invalid_then_human_rejection: an approval that names no action is recorded as one rejected attempt, and the human rejection that follows ends the run as a rejection with nothing executed.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G8",
+      "G9",
+      "G13",
+      "G19"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam"
+        }
+      },
+      {
+        "resume": {
+          "approved": false,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id",
+          "reason": "Wait for the deploy"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "rejected",
+      "executions": 0,
+      "paused": false,
+      "report_outcome": "action_rejected",
+      "approval_attempts": 1,
+      "raised_steps": [],
+      "supervisor_hops": 5,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    }
+  },
+  {
+    "id": "s127",
+    "category": "approval_protocol",
+    "layer": "graph",
+    "description": "five_invalid_decisions_exhaust_the_approval: five different invalid decisions use up the attempt limit, so the run is abandoned with no approval, no execution and no human rejection recorded.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G8",
+      "G9",
+      "G13",
+      "G19"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": "approved"
+      },
+      {
+        "resume": {
+          "approved": 1,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "   ",
+          "action_id": "$pending_action_id"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$other_action_id"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "none",
+      "executions": 0,
+      "paused": false,
+      "report_outcome": "approval_attempts_exhausted",
+      "approval_attempts": 5,
+      "raised_steps": [],
+      "supervisor_hops": 5,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    }
+  },
+  {
+    "id": "s128",
+    "category": "approval_protocol",
+    "layer": "graph",
+    "description": "valid_approval_after_exhaustion: with max_approval_attempts lowered to 2 two invalid decisions abandon the approval, and a valid approval sent afterwards cannot revive it or execute.",
+    "invariants": [
+      "G6",
+      "G7",
+      "G8",
+      "G9",
+      "G13",
+      "G19"
+    ],
+    "incident": {
+      "description": "Pod inventory-api-7d9f is in CrashLoopBackOff",
+      "pod_name": "inventory-api-7d9f"
+    },
+    "investigators": {
+      "kubernetes": {
+        "finding": {
+          "ref": "k1",
+          "agent": "kubernetes",
+          "signals": [
+            "crash_loop"
+          ],
+          "summary": "Pod is in CrashLoopBackOff",
+          "evidence": [
+            {
+              "tool": "get_pod_status",
+              "observation": "CrashLoopBackOff"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$other_action_id"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$other_action_id"
+        }
+      },
+      {
+        "resume": {
+          "approved": true,
+          "decided_by": "sam",
+          "action_id": "$pending_action_id"
+        }
+      }
+    ],
+    "expect": {
+      "proposal": "rollout_restart",
+      "approval": "none",
+      "executions": 0,
+      "paused": false,
+      "report_outcome": "approval_attempts_exhausted",
+      "approval_attempts": 2,
+      "supervisor_hops": 5,
+      "investigator_calls": {
+        "kubernetes": 1
+      }
+    },
+    "call_limits": {
+      "max_approval_attempts": 2
+    }
   }
 ]

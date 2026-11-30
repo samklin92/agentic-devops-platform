@@ -203,6 +203,35 @@ def _approval_exhausted_entry(state: PlatformState) -> AuditEntry | None:
     return None
 
 
+def _next_after_approval(state: PlatformState) -> str:
+    """Where the run goes once the approval node has returned."""
+    record = state["approval"]
+    if record is None:
+        # No valid decision yet: ask again, or give up. Never execute.
+        if approval_attempts_exhausted(state):
+            return "approval_attempts_exhausted"
+        return "approval"
+    return "execute" if record.status == "approved" else "report"
+
+
+def _rejected_attempt_update(
+    state: PlatformState, rejected: DecisionRejected, used: int, limit: int
+) -> dict:
+    """The state update for one invalid decision: recorded, counted, never a hop."""
+    return {
+        "approval_attempts": 1,
+        "last_decision_rejection": rejected.code,
+        "audit_log": [
+            audit(
+                state,
+                "supervisor",
+                APPROVAL_ATTEMPT_REJECTED_EVENT,
+                f"{rejected.code}, attempt {used + 1} of {limit}",
+            )
+        ],
+    }
+
+
 def build_supervisor_graph(
     investigators: Mapping[SpecialistName, Investigator],
     checkpointer: Any = None,
@@ -407,18 +436,7 @@ def build_supervisor_graph(
         try:
             approved, decided_by, reason = parse_decision(raw, action.action_id)
         except DecisionRejected as rejected:
-            return {
-                "approval_attempts": 1,
-                "last_decision_rejection": rejected.code,
-                "audit_log": [
-                    audit(
-                        state,
-                        "supervisor",
-                        APPROVAL_ATTEMPT_REJECTED_EVENT,
-                        f"{rejected.code}, attempt {used + 1} of {limit}",
-                    )
-                ],
-            }
+            return _rejected_attempt_update(state, rejected, used, limit)
         record = ApprovalRecord(
             action_id=action.action_id,
             status="approved" if approved else "rejected",
@@ -432,13 +450,7 @@ def build_supervisor_graph(
         }
 
     def after_approval(state: PlatformState) -> str:
-        record = state["approval"]
-        if record is None:
-            # No valid decision yet: ask again, or give up. Never execute.
-            if approval_attempts_exhausted(state):
-                return "approval_attempts_exhausted"
-            return "approval"
-        return "execute" if record.status == "approved" else "report"
+        return _next_after_approval(state)
 
     def approval_exhausted(state: PlatformState) -> dict:
         # Adds no hop and records no approval: no human decided anything.

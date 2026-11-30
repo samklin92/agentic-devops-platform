@@ -217,7 +217,7 @@ def test_building_the_faults_patches_nothing():
 def test_running_every_mutation_leaves_production_behaviour_unchanged(scenarios):
     before = real_names()
     outcomes = run_mutations(scenarios)
-    assert len(outcomes) == len(MUTATIONS) == 20
+    assert len(outcomes) == len(MUTATIONS) == 25
     assert all(outcome.detected for outcome in outcomes)
     assert real_names() == before
     structured_loop = response(structured("CrashLoopBackOff"))

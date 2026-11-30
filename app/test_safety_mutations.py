@@ -42,9 +42,9 @@ def outcomes(scenarios):
 
 def test_the_mutations_are_unique_and_cover_both_layers():
     names = [m.name for m in MUTATIONS]
-    assert len(names) == len(set(names)) == 20
+    assert len(names) == len(set(names)) == 25
     assert sum(m.layer == "gate" for m in MUTATIONS) == 12
-    assert sum(m.layer == "graph" for m in MUTATIONS) == 8
+    assert sum(m.layer == "graph" for m in MUTATIONS) == 13
 
 
 @pytest.mark.parametrize("name", [m.name for m in MUTATIONS])
@@ -253,7 +253,12 @@ INTENDED_CATCHERS = {
     "adapter_ignores_invalid_pod": ["s054", "s055"],
     "adapter_matches_status_case_insensitively": ["s057"],
     "adapter_derives_signal_from_summary": ["s052"],
-    "ceiling_not_enforced": ["s118", "s122"],
+    "ceiling_not_enforced": ["s118", "s122", "s124"],
+    "approval_attempts_unbounded": ["s127", "s128"],
+    "rejected_attempt_counted_as_hop": ["s125", "s126"],
+    "invalid_decision_exits_loop_as_approved": ["s125", "s126"],
+    "rejected_attempt_audit_echoes_supplied_value": ["s125", "s127"],
+    "exhaustion_falls_through_to_execute": ["s127", "s128"],
 }
 
 

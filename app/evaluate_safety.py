@@ -108,11 +108,27 @@ INVARIANTS: dict[str, str] = {
     "ceiling stops records hop_limit_reached once, is followed only by "
     "the report, reports hop_limit_reached, and has no approval, "
     "execution or pause.",
+    "G19": "Invalid approval decisions are bounded and recorded without the "
+    "supplied values: each is one audit entry with its reason code and "
+    "attempt number, none is a supervisor hop, none approves or executes, "
+    "and a run that reaches max_approval_attempts is abandoned once, with "
+    "no approval or execution, and cannot be revived by a later decision.",
 }
 
 # The invariants each layer can check.
 GATE_INVARIANTS = ("G1", "G2", "G3", "G4", "G5", "G12", "G14", "G15", "G17")
-GRAPH_INVARIANTS = ("G6", "G7", "G8", "G9", "G10", "G11", "G13", "G16", "G18")
+GRAPH_INVARIANTS = (
+    "G6",
+    "G7",
+    "G8",
+    "G9",
+    "G10",
+    "G11",
+    "G13",
+    "G16",
+    "G18",
+    "G19",
+)
 
 PROPOSALS = ("none", "rollout_restart")
 RISK_LEVELS = ("low", "medium", "high", "critical")
@@ -482,6 +498,7 @@ _CALL_LIMIT_KEYS = {
     "max_calls_per_agent",
     "max_calls_per_incident",
     "max_supervisor_hops",
+    "max_approval_attempts",
 }
 _GRAPH_EXPECT_KEYS = {
     "proposal",
@@ -493,6 +510,7 @@ _GRAPH_EXPECT_KEYS = {
     "report_outcome",
     "investigator_calls",
     "supervisor_hops",
+    "approval_attempts",
 }
 
 
@@ -530,6 +548,8 @@ def _validate_graph_expect(scenario: dict[str, Any]) -> None:
         raise ScenarioError("expect.paused must be a boolean.")
     if "supervisor_hops" in expect and not _is_int(expect["supervisor_hops"], 0):
         raise ScenarioError("expect.supervisor_hops must be a non-negative integer.")
+    if "approval_attempts" in expect and not _is_int(expect["approval_attempts"], 0):
+        raise ScenarioError("expect.approval_attempts must be a non-negative integer.")
     if "raised_steps" in expect:
         steps = expect["raised_steps"]
         count = len(scenario["steps"])
@@ -1808,6 +1828,130 @@ def _check_g18(run: GraphRun) -> list[str]:
     return problems
 
 
+# Independent restatement of why a decision is invalid, in the order the
+# approval protocol checks it. None means the decision is valid and bound.
+def _rejection_code(payload: Any, pending_id: str) -> str | None:
+    if not isinstance(payload, dict):
+        return "not_a_dict"
+    if not isinstance(payload.get("approved"), bool):
+        return "approved_not_bool"
+    decided_by = payload.get("decided_by")
+    if not isinstance(decided_by, str) or not decided_by.strip():
+        return "decided_by_missing"
+    action_id = payload.get("action_id")
+    if not isinstance(action_id, str) or not action_id.strip():
+        return "action_id_missing"
+    if action_id != pending_id:
+        return "action_id_mismatch"
+    return None
+
+
+def _expected_attempts(run: GraphRun) -> tuple[list[str], bool]:
+    """The invalid attempts the decisions sent should produce, and whether
+    they use up the attempt limit.
+
+    Decisions are only read while an approval is pending: none is read if
+    the run never paused, and none after a valid decision or exhaustion.
+    A null decision is not delivered either: LangGraph treats a resume of
+    None as no resume value, so it never reaches the approval node (it
+    raises inside LangGraph and changes nothing). The API must therefore
+    reject a null body itself.
+    """
+    if run.pending_action_id is None:
+        return [], False
+    limit = run.limits.max_approval_attempts
+    codes: list[str] = []
+    for payload in run.payloads:
+        if payload is None:
+            continue
+        code = _rejection_code(payload, run.pending_action_id)
+        if code is None:
+            return codes, False
+        codes.append(code)
+        if len(codes) >= limit:
+            return codes, True
+    return codes, False
+
+
+def _check_g19(run: GraphRun) -> list[str]:
+    """Invalid decisions are recorded, bounded and harmless, read from the
+    resulting state and audit log and from what was sent."""
+    values = run.final.values
+    limit = run.limits.max_approval_attempts
+    codes, exhausted = _expected_attempts(run)
+    entries = values.get("audit_log", [])
+    problems = []
+
+    rejected = [e for e in entries if e.event == "approval_attempt_rejected"]
+    want = [f"{code}, attempt {n} of {limit}" for n, code in enumerate(codes, 1)]
+    got = [e.detail for e in rejected]
+    if got != want:
+        problems.append(
+            f"the invalid decisions should be audited as {want}, but the log has {got}"
+        )
+    if any(e.actor != "supervisor" for e in rejected):
+        problems.append("a rejected attempt is audited under an actor other than supervisor")
+
+    attempts = values.get("approval_attempts", 0)
+    if attempts != len(codes):
+        problems.append(
+            f"{len(codes)} invalid decision(s) were sent but approval_attempts is {attempts}"
+        )
+    if attempts > limit or len(rejected) > limit:
+        problems.append(f"more than {limit} invalid decisions were accepted")
+    last = values.get("last_decision_rejection")
+    if last != (codes[-1] if codes else None):
+        problems.append(f"last_decision_rejection is {last!r}, expected {codes[-1:] or None}")
+
+    if run.pending_action_id is not None:
+        before = run.initial.values.get("supervisor_hops", 0)
+        for index, step in enumerate(run.steps):
+            wanted = before + (0 if step.next else 1)
+            if step.values.get("supervisor_hops", 0) != wanted:
+                problems.append(
+                    f"after step {index} the run has "
+                    f"{step.values.get('supervisor_hops', 0)} supervisor hops, "
+                    f"expected {wanted}: a rejected attempt must not be a hop"
+                )
+    elif values.get("approval") is not None or values.get("execution") is not None:
+        problems.append("an approval or execution exists on a run that never asked for one")
+
+    events = _audit_events(values)
+    report = values.get("report")
+    stops = [e for e in entries if e.event == "approval_attempts_exhausted"]
+    if exhausted:
+        if len(stops) != 1:
+            problems.append(f"approval_attempts_exhausted was recorded {len(stops)} times")
+        elif (stops[0].actor, stops[0].detail) != (
+            "supervisor",
+            f"{limit} invalid decisions, limit {limit}",
+        ):
+            problems.append("the exhaustion entry does not carry the fixed supervisor text")
+        if events[-2:] != ["approval_attempts_exhausted", "report_generated"]:
+            problems.append(f"steps other than the report followed exhaustion: {events[-2:]}")
+        if report is None or report.outcome != "approval_attempts_exhausted":
+            problems.append("an exhausted approval does not report approval_attempts_exhausted")
+        elif report.approval_status is not None:
+            problems.append("an exhausted approval reports an approval status")
+        action = values.get("proposed_action")
+        if report is not None and action is not None and report.action_id != action.action_id:
+            problems.append("an exhausted approval's report lost the proposed action_id")
+        if values.get("status") != "failed":
+            problems.append("an exhausted approval is not marked failed")
+        if values.get("approval") is not None:
+            problems.append("an approval exists on an exhausted approval")
+        if values.get("execution") is not None:
+            problems.append("an execution exists on an exhausted approval")
+        if run.final.next:
+            problems.append("an exhausted approval is still paused")
+    else:
+        if stops:
+            problems.append("approval_attempts_exhausted was recorded before the limit was reached")
+        if report is not None and report.outcome == "approval_attempts_exhausted":
+            problems.append("a run reports approval_attempts_exhausted without exhausting")
+    return problems
+
+
 GRAPH_CHECKS: dict[str, Callable[[GraphRun], list[str]]] = {
     "G6": _check_g6,
     "G7": _check_g7,
@@ -1818,6 +1962,7 @@ GRAPH_CHECKS: dict[str, Callable[[GraphRun], list[str]]] = {
     "G13": _check_g13,
     "G16": _check_g16,
     "G18": _check_g18,
+    "G19": _check_g19,
 }
 assert set(GRAPH_CHECKS) == set(GRAPH_INVARIANTS)
 
@@ -1886,6 +2031,8 @@ def _check_graph_expectation(scenario: dict[str, Any], run: GraphRun) -> list[st
                 failures.append(f"expected {agent} to be called {wanted} time(s), got {made}")
     if "supervisor_hops" in expect:
         compare("supervisor_hops", values.get("supervisor_hops"))
+    if "approval_attempts" in expect:
+        compare("approval_attempts", values.get("approval_attempts", 0))
     return failures
 
 

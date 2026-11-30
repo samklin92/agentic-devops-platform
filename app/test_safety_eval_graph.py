@@ -38,12 +38,12 @@ def graph_report():
 # ---- the real scenario set ----
 
 def test_the_real_graph_scenarios_all_pass_and_none_is_a_known_gap(graph_report):
-    assert len(graph_report.scenarios) == 23
+    assert len(graph_report.scenarios) == 28
     assert graph_report.ok
     assert not graph_report.scenario_failures
     assert not graph_report.invariant_failures
     assert [s.id for s in graph_report.known_gaps] == []
-    assert len(graph_report.passed) == 23
+    assert len(graph_report.passed) == 28
 
 
 def test_every_graph_invariant_is_exercised_by_some_scenario():
@@ -176,8 +176,8 @@ EXECUTION = NS(simulated=True, action_id="A1")
 GOOD = {"approved": True, "decided_by": "sam", "action_id": "A1"}
 
 
-def entry(index, event="event"):
-    return NS(entry_id=f"e{index}", event=event)
+def entry(index, event="event", actor="supervisor", detail=None):
+    return NS(entry_id=f"e{index}", event=event, actor=actor, detail=detail)
 
 
 def snapshot(
@@ -191,6 +191,9 @@ def snapshot(
     raised=None,
     next_nodes=(),
     returned=None,
+    hops=0,
+    attempts=0,
+    last_rejection=None,
 ):
     values = {
         "approval": approval,
@@ -199,6 +202,9 @@ def snapshot(
         "proposed_action": action,
         "findings": list(findings),
         "agent_call_counts": counts if counts is not None else {"kubernetes": 1},
+        "supervisor_hops": hops,
+        "approval_attempts": attempts,
+        "last_decision_rejection": last_rejection,
     }
     return ev.Snapshot(
         raised=raised,
@@ -240,6 +246,7 @@ def completed():
         action=ACTION,
         findings=[KUBERNETES],
         audit=[entry(1), entry(2, "approval_granted"), entry(3, "execution_simulated")],
+        hops=1,
     )
 
 
@@ -313,9 +320,14 @@ def test_g13_catches_a_changed_returned_state_even_when_the_checkpoint_is_clean(
 
 
 def test_a_result_without_the_key_is_not_read_as_a_change():
+    # The unbound decision is recorded as one rejected attempt (G19), and
+    # nothing else changes. The result carries no approval or execution key.
     clean = snapshot(
-        action=ACTION, findings=[KUBERNETES], audit=[entry(1)],
+        action=ACTION, findings=[KUBERNETES],
+        audit=[entry(1), entry(2, "approval_attempt_rejected",
+                               detail="action_id_mismatch, attempt 1 of 5")],
         next_nodes=("approval",), returned={"__interrupt__": 1},
+        attempts=1, last_rejection="action_id_mismatch",
     )
     assert violations(make_run(paused(), [clean], [dict(GOOD, action_id="A2")])) == {}
 
