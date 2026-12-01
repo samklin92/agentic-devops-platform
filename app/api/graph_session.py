@@ -61,3 +61,36 @@ def graph_session(
         yield build_supervisor_graph(investigators, saver)
     finally:
         connection.close()
+
+
+def awaiting_approval(snapshot: Any) -> bool:
+    """True if the run is paused at the approval step with a request pending."""
+    return tuple(snapshot.next) == ("approval",) and any(
+        task.interrupts for task in snapshot.tasks
+    )
+
+
+def pending_approval_payload(snapshot: Any) -> dict[str, Any] | None:
+    """What the approval step is asking for now, or None."""
+    if not awaiting_approval(snapshot):
+        return None
+    for task in snapshot.tasks:
+        for interrupt in task.interrupts:
+            value = interrupt.value
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def read_state(
+    checkpoint_db_path: str | Path,
+    investigators: Mapping[str, Investigator],
+    incident_id: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The saved state of an incident and its pending approval request, if any.
+
+    An incident that has not saved anything yet gives an empty state.
+    """
+    with graph_session(checkpoint_db_path, investigators) as graph:
+        snapshot = graph.get_state(thread_config(incident_id))
+    return dict(snapshot.values), pending_approval_payload(snapshot)

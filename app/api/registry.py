@@ -75,6 +75,10 @@ class IncidentRegistry(Protocol):
         error_code: str | None = None,
     ) -> bool: ...
 
+    def list_involving(
+        self, principal_id: str, limit: int = 50
+    ) -> list[IncidentRecord]: ...
+
     def mark_interrupted(self) -> int: ...
 
     def count(self) -> int: ...
@@ -149,16 +153,13 @@ class SqliteIncidentRegistry:
         assert record is not None
         return record
 
-    def get(self, incident_id: str) -> IncidentRecord | None:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT incident_id, created_by, approvers, run_state, "
-                "last_error_code, created_at, updated_at "
-                "FROM incidents WHERE incident_id = ?",
-                (incident_id,),
-            ).fetchone()
-        if row is None:
-            return None
+    _COLUMNS = (
+        "incident_id, created_by, approvers, run_state, "
+        "last_error_code, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _record(row: tuple) -> IncidentRecord:
         return IncidentRecord(
             incident_id=row[0],
             created_by=row[1],
@@ -168,6 +169,30 @@ class SqliteIncidentRegistry:
             created_at=datetime.fromisoformat(row[5]),
             updated_at=datetime.fromisoformat(row[6]),
         )
+
+    def get(self, incident_id: str) -> IncidentRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT {self._COLUMNS} FROM incidents WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+        return None if row is None else self._record(row)
+
+    def list_involving(
+        self, principal_id: str, limit: int = 50
+    ) -> list[IncidentRecord]:
+        """Incidents the principal created or may decide, newest first."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT {self._COLUMNS} FROM incidents "
+                "WHERE created_by = ? OR EXISTS ("
+                "SELECT 1 FROM json_each(incidents.approvers) WHERE value = ?) "
+                "ORDER BY created_at DESC, incident_id DESC LIMIT ?",
+                (principal_id, principal_id, limit),
+            ).fetchall()
+        return [self._record(row) for row in rows]
 
     def transition(
         self,

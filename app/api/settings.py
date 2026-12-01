@@ -5,11 +5,13 @@ setting is refused, so a misspelt security setting can never be silently
 ignored.
 """
 
+import re
 from collections.abc import Mapping
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ENV_PREFIX = "API_"
+_ENVIRONMENT = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 
 
 class Settings(BaseModel):
@@ -24,10 +26,31 @@ class Settings(BaseModel):
     queue_limit: int = Field(default=8, ge=0, le=1024)
     retry_after_seconds: int = Field(default=5, ge=1, le=3600)
     max_body_bytes: int = Field(default=16_384, ge=1_024, le=1_048_576)
+    # The environments an incident may name. Anything else is refused.
+    environments: tuple[str, ...] = ("production", "staging", "development")
     # Four-eyes approval: the creator of an incident cannot decide it.
     allow_self_approval: bool = False
     # Interactive docs and the OpenAPI schema are off unless asked for.
     expose_docs: bool = False
+
+    @field_validator("environments", mode="before")
+    @classmethod
+    def _split_environments(cls, value):
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("environments")
+    @classmethod
+    def _check_environments(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise ValueError("At least one environment is required.")
+        for name in value:
+            if not _ENVIRONMENT.fullmatch(name):
+                raise ValueError("An environment is a short lowercase name.")
+        if len(set(value)) != len(value):
+            raise ValueError("Environments must be unique.")
+        return value
 
     @property
     def capacity(self) -> int:

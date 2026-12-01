@@ -240,3 +240,47 @@ def test_the_table_has_no_state_check_so_new_states_need_no_migration(tmp_path):
             "SELECT sql FROM sqlite_master WHERE name = 'incidents'"
         ).fetchone()[0]
     assert "CHECK" not in sql.upper()
+
+
+# ---- listing what a principal is involved in ----
+
+
+def test_list_involving_returns_created_and_assigned_incidents_newest_first(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    ticks = iter(datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=n) for n in range(50))
+    registry = SqliteIncidentRegistry(tmp_path / "r.db", clock=lambda: next(ticks))
+    registry.create("a", "alice", ["bob"])
+    registry.create("b", "carol", ["alice"])
+    registry.create("c", "dave", ["bob"])
+    registry.create("d", "alice", [])
+
+    assert [r.incident_id for r in registry.list_involving("alice")] == ["d", "b", "a"]
+    assert [r.incident_id for r in registry.list_involving("bob")] == ["c", "a"]
+    assert [r.incident_id for r in registry.list_involving("carol")] == ["b"]
+    assert registry.list_involving("nobody") == []
+
+
+def test_list_involving_honours_the_limit(registry):
+    for n in range(5):
+        registry.create(f"inc-{n}", "alice", [])
+    assert len(registry.list_involving("alice", limit=2)) == 2
+    assert len(registry.list_involving("alice", limit=500)) == 5
+
+
+@pytest.mark.parametrize("limit", [0, -1, 501, True, "5", None, 1.5])
+def test_list_involving_refuses_a_bad_limit(registry, limit):
+    with pytest.raises(ValueError):
+        registry.list_involving("alice", limit=limit)
+
+
+def test_a_substring_of_an_approver_id_is_not_involvement(registry):
+    registry.create("inc-1", "alice", ["bobby"])
+    assert registry.list_involving("bob") == []
+    assert registry.list_involving("bobby")[0].incident_id == "inc-1"
+
+
+def test_list_involving_treats_the_principal_as_text(registry):
+    registry.create("inc-1", "alice", ["bob"])
+    assert registry.list_involving("x' OR '1'='1") == []
+    assert registry.list_involving('%') == []

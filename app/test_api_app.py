@@ -342,3 +342,36 @@ def test_two_apps_do_not_share_state(tmp_path):
     finally:
         first.state.runner.shutdown()
         second.state.runner.shutdown()
+
+
+# ---- startup recovery ----
+
+
+def test_a_restart_ends_queued_and_running_runs_but_not_one_awaiting_a_decision(tmp_path, caplog):
+    registry = SqliteIncidentRegistry(tmp_path / "registry.sqlite")
+    for name in ("queued", "running", "waiting"):
+        registry.create(name, "alice", ["bob"])
+    registry.transition("running", ["queued"], "running")
+    registry.transition("waiting", ["queued"], "running")
+    registry.transition("waiting", ["running"], "awaiting_approval")
+
+    application = create_app(make_settings(tmp_path), investigators=FAKES, registry=registry)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.api"):
+            with TestClient(application):
+                pass
+        assert registry.get("queued").run_state == "interrupted"
+        assert registry.get("running").run_state == "interrupted"
+        assert registry.get("running").last_error_code == "process_restarted"
+        assert registry.get("waiting").run_state == "awaiting_approval"
+        assert "2 interrupted" in caplog.text
+    finally:
+        application.state.runner.shutdown()
+
+
+def test_a_start_with_nothing_to_recover_logs_nothing(tmp_path, caplog):
+    application = create_app(make_settings(tmp_path), investigators=FAKES)
+    with caplog.at_level(logging.WARNING, logger="app.api"):
+        with TestClient(application):
+            pass
+    assert "interrupted" not in caplog.text

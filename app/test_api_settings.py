@@ -77,3 +77,28 @@ def test_a_value_that_is_not_a_number_is_refused(raw):
 def test_an_empty_boolean_is_refused_rather_than_read_as_false():
     with pytest.raises(ValidationError):
         Settings.from_env({"API_ALLOW_SELF_APPROVAL": ""})
+
+
+# ---- the environments allowlist ----
+
+
+def test_the_default_environments():
+    assert Settings().environments == ("production", "staging", "development")
+
+
+def test_environments_can_be_given_as_a_comma_separated_list():
+    settings = Settings.from_env({"API_ENVIRONMENTS": "prod, staging ,lab"})
+    assert settings.environments == ("prod", "staging", "lab")
+
+
+def test_environments_can_be_given_as_a_sequence():
+    assert Settings(environments=["lab"]).environments == ("lab",)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", " , ", "Prod", "has space", "a_b", "x" * 33, "prod,prod", "1abc", "a;b"],
+)
+def test_bad_environments_are_refused(value):
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_ENVIRONMENTS": value})

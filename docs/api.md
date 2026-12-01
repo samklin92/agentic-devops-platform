@@ -1,9 +1,10 @@
 # API layer (Phase 2, milestone 3)
 
 The HTTP API wraps the Supervisor graph. This page describes what exists
-after sub-milestone 3.1 (the foundation). Later sub-milestones add the
-incident endpoints (3.2), identity and the decision endpoint (3.3), rate
-limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
+after sub-milestones 3.1 (the foundation) and 3.2 (the incident endpoints).
+Later sub-milestones add API-key authentication and the decision endpoint
+(3.3), rate limiting and the API audit sink (3.4) and an API safety
+evaluation (3.5).
 
 ## Design decisions
 
@@ -19,7 +20,8 @@ limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
 
 ## What exists in 3.1
 
-`app/api/` holds the pieces below. There is one public route, `GET /health`.
+`app/api/` holds the pieces below. `GET /health` is the one route that
+needs no credentials.
 
 | Module | Responsibility |
 |---|---|
@@ -31,7 +33,12 @@ limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
 | `investigators.py` | Validation of the specialist mapping and the default stdio mapping. |
 | `errors.py` | One error format that never echoes input. |
 | `body_limit.py` | Rejects oversized bodies, declared or streamed. |
-| `main.py` | `create_app(settings, investigators, registry, runner)`. |
+| `main.py` | `create_app(settings, investigators, registry, runner, authenticator)`. |
+| `auth.py` | `Principal`, the `Authenticator` interface, a fail-closed default and `require_role`. |
+| `authz.py` | Per-incident visibility and approver validation. |
+| `schemas.py` | Strict request model and the response views. |
+| `jobs.py` | The job that runs one incident and follows it in the registry. |
+| `routes_incidents.py` | The four incident endpoints. |
 
 ### Bounded admission
 
@@ -67,6 +74,74 @@ field name the caller invented (shown as `*`). An unexpected failure is
 logged in full on the server and answered with a fixed message. The
 interactive docs and the OpenAPI schema are off unless `expose_docs` is
 set.
+
+## Incident endpoints (3.2)
+
+| Route | Who | Answers |
+|---|---|---|
+| `POST /incidents` | `operator` | 202 with `{incident_id, run_state: "queued"}` and a `Location` header |
+| `GET /incidents` | any role | the incidents the caller created or may decide, newest first (`limit` 1 to 100) |
+| `GET /incidents/{id}` | creator or an approver of it | the incident view |
+| `GET /incidents/{id}/audit` | creator or an approver of it | the checkpointed audit trail |
+
+Order of checks on `POST`: authentication (401), role (403), body
+validation (422), environment (422), approvers (422), capacity (503). An
+incident is stored only after capacity has been reserved.
+
+### Authentication is an interface in 3.2
+
+`Authenticator` returns a `Principal` (an id and roles from `viewer`,
+`operator`, `approver`) or raises 401, and lists the principals who hold
+the approver role. The app takes one as an argument. **Without one, every
+protected endpoint answers 401**, so an app that was never configured
+cannot be used. The static API-key implementation arrives in 3.3. The
+tests use a header-trusting authenticator that lives in a test module so
+the application cannot import it.
+
+### Who sees what
+
+A principal sees an incident only if it created it or is one of its
+approvers; a role alone grants nothing. Anyone else gets the same 404 body
+as for an id that does not exist, so ids cannot be probed.
+
+### Opening an incident
+
+The body is strict: unknown fields are refused, so a caller cannot choose
+the incident id, source or time, which the server sets. Text is bounded
+(description 2000 characters), `namespace` follows the DNS label rule,
+resource names follow the DNS subdomain rule, `environment` must be in the
+`environments` setting, and approvers use a safe character set.
+
+Every approver must hold the approver role. With four-eyes approval
+(`allow_self_approval=False`, the default) at least one approver must be
+someone other than the creator, or nobody could decide the incident. The
+errors never say which id was refused. Duplicate approvers are stored once.
+
+### The run
+
+The job moves the registry `queued`, `running`, then `awaiting_approval` or
+`finished`. A specialist failure is contained by the graph, so the run
+still ends `finished` and the report carries the outcome
+(`investigation_failed`). A crash of the job itself ends `failed` with the
+fixed code `run_error`; the exception goes to the log only. A job whose
+incident is no longer `queued` (a restart ended it) does nothing. At
+startup, queued and running runs are marked `interrupted`; a run waiting
+for a decision keeps its pause in the checkpoint.
+
+### What the view shows, and what it leaves out
+
+The incident view combines the registry record with the saved graph state:
+routing, findings with their evidence, correlations, the proposed action,
+the pending approval request (`attempt`, `attempts_remaining`,
+`last_rejection`), the decision, the simulated execution and the report.
+It is written out field by field. Call limits, usage records, and the text
+of specialist exceptions are left out on purpose, because exception text
+can carry paths and hostnames. An incident that has saved nothing yet has
+an empty view.
+
+Handlers are plain `def`, so the framework runs them on its own threads
+and never on the event loop. Reads open a short-lived checkpoint
+connection per request and do not go through the bounded runner.
 
 ## Event-loop guard
 
@@ -130,4 +205,10 @@ This was checked, not assumed.
 | `test_api_graph_session` | Event-loop guard, connections, parallel jobs, usage isolation |
 | `test_api_investigators` | Mapping validation, default mapping, no embedding model |
 | `test_api_investigators_stdio` | Shared investigators against real subprocesses |
-| `test_api_app` | Error format, no echo, body limit, 503, docs off, wiring |
+| `test_api_app` | Error format, no echo, body limit, 503, docs off, wiring, startup recovery |
+| `test_api_auth` | Principal, fail-closed default, order of 401, 403 and 422 |
+| `test_api_authz` | Involvement, indistinguishable 404, approver rules and four-eyes |
+| `test_api_schemas` | Request rules, views from real saved state, snapshot helpers |
+| `test_api_jobs` | Run states, crash handling, no double run |
+| `test_api_incidents` | The endpoints end to end, visibility, listing, audit, capacity |
+| `test_api_support` | Shared helpers (test only, no tests of its own) |
