@@ -28,3 +28,6 @@ Thumbs.db
 
 # Local SQLite checkpoints
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
