@@ -102,3 +102,19 @@ def test_environments_can_be_given_as_a_sequence():
 def test_bad_environments_are_refused(value):
     with pytest.raises(ValidationError):
         Settings.from_env({"API_ENVIRONMENTS": value})
+
+
+# ---- the key file path ----
+
+
+def test_no_key_file_is_the_default():
+    assert Settings().api_keys_path is None
+
+
+def test_the_key_file_path_can_come_from_the_environment():
+    assert Settings.from_env({"API_API_KEYS_PATH": "/etc/platform/keys.json"}).api_keys_path == "/etc/platform/keys.json"
+
+
+def test_an_empty_key_file_path_is_refused_rather_than_read_as_none():
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_API_KEYS_PATH": ""})

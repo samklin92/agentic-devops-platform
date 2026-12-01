@@ -31,3 +31,7 @@ Thumbs.db
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
+
+# Real API-key files (the example in docs/ is committed)
+api_keys.json
+api_keys.local.json

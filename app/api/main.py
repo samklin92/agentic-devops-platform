@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.apikeys import ApiKeyAuthenticator
 from app.api.auth import Authenticator, DenyAllAuthenticator
 from app.api.body_limit import BodyLimitMiddleware
 from app.api.errors import install_error_handlers
@@ -60,8 +61,15 @@ def create_app(
     app.state.investigators = investigators
     app.state.registry = registry
     app.state.runner = runner
-    # Without an authenticator every protected endpoint answers 401.
-    app.state.authenticator = authenticator or DenyAllAuthenticator()
+    # Without an authenticator every protected endpoint answers 401. A key
+    # file that cannot be used is the same thing: see apikeys.py.
+    if authenticator is None:
+        authenticator = (
+            ApiKeyAuthenticator(settings.api_keys_path)
+            if settings.api_keys_path
+            else DenyAllAuthenticator()
+        )
+    app.state.authenticator = authenticator
 
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
     install_error_handlers(app)

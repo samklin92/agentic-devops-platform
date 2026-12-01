@@ -1,0 +1,28 @@
+{
+  "principals": {
+    "alice": {
+      "roles": [
+        "operator"
+      ]
+    },
+    "bob": {
+      "roles": [
+        "approver"
+      ]
+    },
+    "carol": {
+      "roles": [
+        "approver",
+        "viewer"
+      ]
+    }
+  },
+  "keys": [
+    {
+      "key_id": "alice-example",
+      "principal": "alice",
+      "sha256": "1b70b6526ef5894228a4ecd881d64ffe00a6e97963bb7c7e40a34a7ec4e5ab8c",
+      "expires_at": "2099-01-01T00:00:00Z"
+    }
+  ]
+}

@@ -30,6 +30,8 @@ class Settings(BaseModel):
     environments: tuple[str, ...] = ("production", "staging", "development")
     # Four-eyes approval: the creator of an incident cannot decide it.
     allow_self_approval: bool = False
+    # The API-key file. Unset means nobody can authenticate.
+    api_keys_path: str | None = Field(default=None, min_length=1)
     # Interactive docs and the OpenAPI schema are off unless asked for.
     expose_docs: bool = False
 

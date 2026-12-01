@@ -1,10 +1,9 @@
 # API layer (Phase 2, milestone 3)
 
 The HTTP API wraps the Supervisor graph. This page describes what exists
-after sub-milestones 3.1 (the foundation) and 3.2 (the incident endpoints).
-Later sub-milestones add API-key authentication and the decision endpoint
-(3.3), rate limiting and the API audit sink (3.4) and an API safety
-evaluation (3.5).
+after sub-milestones 3.1 (the foundation), 3.2 (the incident endpoints) and
+3.3a (identity). Later sub-milestones add the decision endpoint (3.3b), rate
+limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
 
 ## Design decisions
 
@@ -35,6 +34,8 @@ needs no credentials.
 | `body_limit.py` | Rejects oversized bodies, declared or streamed. |
 | `main.py` | `create_app(settings, investigators, registry, runner, authenticator)`. |
 | `auth.py` | `Principal`, the `Authenticator` interface, a fail-closed default and `require_role`. |
+| `apikeys.py` | The key file model, strict validation and the fail-closed `ApiKeyAuthenticator`. |
+| `keys.py` | The key tool: `generate`, `check`, `hash`. |
 | `authz.py` | Per-incident visibility and approver validation. |
 | `schemas.py` | Strict request model and the response views. |
 | `jobs.py` | The job that runs one incident and follows it in the registry. |
@@ -88,15 +89,15 @@ Order of checks on `POST`: authentication (401), role (403), body
 validation (422), environment (422), approvers (422), capacity (503). An
 incident is stored only after capacity has been reserved.
 
-### Authentication is an interface in 3.2
+### Authentication is an interface
 
 `Authenticator` returns a `Principal` (an id and roles from `viewer`,
 `operator`, `approver`) or raises 401, and lists the principals who hold
-the approver role. The app takes one as an argument. **Without one, every
-protected endpoint answers 401**, so an app that was never configured
-cannot be used. The static API-key implementation arrives in 3.3. The
-tests use a header-trusting authenticator that lives in a test module so
-the application cannot import it.
+the approver role. The app takes one as an argument, or builds the API-key
+authenticator from `api_keys_path`. **With neither, every protected
+endpoint answers 401**, so an app that was never configured cannot be
+used. Most tests use a header-trusting authenticator that lives in a test
+module so the application cannot import it.
 
 ### Who sees what
 
@@ -142,6 +143,79 @@ an empty view.
 Handlers are plain `def`, so the framework runs them on its own threads
 and never on the event loop. Reads open a short-lived checkpoint
 connection per request and do not go through the bounded runner.
+
+## Identity: API keys (3.3a)
+
+Callers send `Authorization: Bearer adp_<43 characters>`. The token is 256
+bits of randomness, and only its sha256 is stored, in a JSON key file named
+by the `api_keys_path` setting. With no path set nobody can authenticate.
+
+```json
+{
+  "principals": {"alice": {"roles": ["operator"]}, "bob": {"roles": ["approver"]}},
+  "keys": [
+    {"key_id": "alice-1", "principal": "alice", "sha256": "<64 hex>",
+     "expires_at": "2027-03-01T00:00:00Z", "disabled": false}
+  ]
+}
+```
+
+`expires_at` (with a zone) and `disabled` are optional. Roles belong to the
+principal, so every key of a principal has the same roles. An empty `keys`
+list is valid and revokes everyone. `docs/api_keys.example.json` is a
+starting point; real key files are git-ignored (`api_keys.json`).
+
+The file is checked strictly. Unknown fields, repeated fields (JSON would
+silently keep the last), unknown roles, duplicate key ids or hashes,
+unknown principals and expiries without a zone all make the file invalid.
+
+### Failing closed
+
+- The file is validated completely into a new immutable key set. Only a set
+  that passed becomes active, so a partly loaded set is never used.
+- If the file is missing, unreadable or invalid, **every request is
+  refused with 401**. The last good key set is not kept, so a typo made
+  while revoking a key cannot leave that key working.
+- The file is re-read at most once a second and parsed again only when its
+  content changed. A corrected file restores authentication, and a revoked
+  key stops working, with no restart. Expiry is checked against the clock
+  on every request.
+- The same applies at startup: an unusable file starts the app denied and
+  logs an ERROR, so there is one rule instead of two.
+- Every refusal is the same 401 (`WWW-Authenticate: Bearer`), whatever the
+  reason: no token, wrong scheme, two headers, unknown, disabled, expired
+  or a denied state. The reason, as a short code and a position such as
+  `keys[2]`, goes to the log once per cause. No token, hash or file
+  content is ever logged. `/health` is not affected.
+- The presented token is hashed and compared with `hmac.compare_digest`
+  against every entry, with no early exit.
+
+### The key tool
+
+```
+python -m app.api.keys generate --principal alice --roles operator [--key-id ID] [--expires 2027-03-01]
+python -m app.api.keys check api_keys.json
+python -m app.api.keys hash            # reads a token from standard input
+```
+
+`generate` prints the token once and never stores it, with the entry to add
+to `keys` and the entry to add to `principals` if the principal is new. A
+date is midnight UTC. **Run `check` before saving an edit**: it validates
+the file exactly as the API does, and an invalid file locks everyone out.
+
+### Rotating a key
+
+1. `generate` a second key for the principal and add its entry. Both keys
+   work.
+2. Switch the client to the new token.
+3. Set `"disabled": true` on the old entry (or delete it). The old token
+   stops working within a second.
+
+### Approvers
+
+`known_approvers` is the set of principals that hold the approver role and
+have at least one active key. Opening an incident accepts only those, so an
+approver whose keys are all disabled or expired cannot be assigned.
 
 ## Event-loop guard
 
@@ -211,4 +285,7 @@ This was checked, not assumed.
 | `test_api_schemas` | Request rules, views from real saved state, snapshot helpers |
 | `test_api_jobs` | Run states, crash handling, no double run |
 | `test_api_incidents` | The endpoints end to end, visibility, listing, audit, capacity |
+| `test_api_apikeys` | File validation, authentication, reload, failing closed, logging |
+| `test_api_keys_cli` | The key tool and the committed example |
+| `test_api_identity` | API keys through the real app: roles, revocation, rotation, lockout |
 | `test_api_support` | Shared helpers (test only, no tests of its own) |
