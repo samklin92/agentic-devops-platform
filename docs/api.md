@@ -249,7 +249,7 @@ framework first.
 | 409 `decision_in_progress` | Another decision is being applied. |
 | 409 `not_awaiting_approval` | The incident is not waiting for a decision, or its checkpoint showed it was not. |
 | 503 with `Retry-After` | No capacity. Checked before the claim, so the incident keeps waiting. |
-| 500 `decision_failed` | An unexpected failure. The incident is `failed` or `interrupted`, never silently lost. |
+| 500 `decision_failed` | An unexpected failure. Depending on checkpoint evidence, the incident returns to `awaiting_approval` for a safe retry or becomes `finished` or `interrupted`. |
 
 ### The durable claim
 
@@ -270,7 +270,7 @@ The job then settles the registry from what the checkpoint says afterwards:
 | Valid rejection, or approval with the simulated execution completed | `deciding` to `finished` |
 | Attempt limit exhausted | `deciding` to `finished` |
 | Checkpoint not waiting when inspected | `deciding` to `finished` or `interrupted`; the graph is not resumed |
-| Unexpected failure, checkpoint untouched and still waiting | `deciding` to `failed` (`decision_error`) |
+| Unexpected failure, checkpoint untouched and still waiting | `deciding` to `awaiting_approval` (`decision_error`); a fresh decision claim is required to retry |
 | Unexpected failure, run completed anyway | `deciding` to `finished` |
 | Unexpected failure, anything else | `deciding` to `interrupted` |
 

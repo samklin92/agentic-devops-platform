@@ -13,7 +13,8 @@ registry from what the checkpoint says afterwards:
     invalid, last attempt         deciding -> finished            (exhausted)
     valid, run completed          deciding -> finished            (applied)
     checkpoint not waiting        deciding -> finished/interrupted (stale)
-    unexpected failure            deciding -> failed or interrupted, by evidence
+    unexpected failure            deciding -> awaiting_approval (untouched),
+                                   interrupted or finished (by checkpoint evidence)
 """
 
 import logging
@@ -109,9 +110,9 @@ def _after_failure(registry, incident_id, checkpoint_db_path, investigators) -> 
     """An unexpected error. What the checkpoint says now decides the state."""
     verdict = read_verdict(checkpoint_db_path, investigators, incident_id)
     if verdict.kind == "awaiting_approval":
-        # Still waiting and untouched: the decision was not applied.
-        _transition(registry, incident_id, "failed", "decision_error")
-        return DecisionResult("failed", "failed", code="decision_error")
+        # The checkpoint proves no decision was accepted; allow a safe retry.
+        _transition(registry, incident_id, "awaiting_approval")
+        return DecisionResult("failed", "awaiting_approval", code="decision_error")
     if verdict.kind == "finished":
         _transition(registry, incident_id, "finished")
         return DecisionResult("applied", "finished")

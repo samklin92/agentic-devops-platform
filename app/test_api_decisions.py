@@ -180,8 +180,9 @@ def test_an_approval_already_accepted_is_never_replayed(db_path, registry, monke
 # ---- unexpected failures: the checkpoint decides the state ----
 
 
-def test_a_failure_that_changed_nothing_ends_failed_with_a_fixed_code(db_path, registry, monkeypatch, caplog):
+def test_a_failure_that_changed_nothing_allows_a_safe_retry(db_path, registry, monkeypatch, caplog):
     action_id = waiting(db_path, registry)
+    real = decisions.invoke_graph
 
     def breaks(*args, **kwargs):
         raise RuntimeError("database is locked at /srv/secret")
@@ -189,11 +190,24 @@ def test_a_failure_that_changed_nothing_ends_failed_with_a_fixed_code(db_path, r
     monkeypatch.setattr(decisions, "invoke_graph", breaks)
     with caplog.at_level(logging.ERROR, logger="app.api"):
         result = decide(db_path, registry, action_id, approved=True)
-    assert (result.kind, result.run_state, result.code) == ("failed", "failed", "decision_error")
+
+    assert (result.kind, result.run_state, result.code) == (
+        "failed", "awaiting_approval", "decision_error"
+    )
     record = registry.get("inc-001")
-    assert (record.run_state, record.last_error_code) == ("failed", "decision_error")
+    assert record.run_state == "awaiting_approval"
+    assert record.last_error_code is None
     assert "/srv/secret" not in repr(record) and "/srv/secret" in caplog.text
     assert saved(db_path).values["approval"] is None
+
+    # Once the transient failure is gone, acquire a fresh claim and retry.
+    monkeypatch.setattr(decisions, "invoke_graph", real)
+    assert registry.transition("inc-001", ["awaiting_approval"], "deciding")
+    retry = decide(db_path, registry, action_id, approved=True)
+
+    assert (retry.kind, retry.run_state) == ("applied", "finished")
+    assert registry.get("inc-001").run_state == "finished"
+    assert saved(db_path).values["approval"].status == "approved"
 
 
 def test_a_failure_after_the_run_completed_is_settled_as_applied(db_path, registry, monkeypatch):

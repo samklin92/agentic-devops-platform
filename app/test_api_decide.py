@@ -397,7 +397,7 @@ def test_a_slow_decision_answers_202_and_carries_on_in_the_background(tmp_path, 
         shutdown(application)
 
 
-def test_a_failure_applying_a_decision_is_a_generic_500_and_a_failed_incident(tmp_path, monkeypatch, caplog):
+def test_a_failure_applying_a_decision_is_a_generic_500_and_a_retryable_incident(tmp_path, monkeypatch, caplog):
     application = make_app(tmp_path)
     try:
         client = make_client(application)
@@ -406,12 +406,14 @@ def test_a_failure_applying_a_decision_is_a_generic_500_and_a_failed_incident(tm
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("locked at /srv/secret")))
         with caplog.at_level(logging.ERROR, logger="app.api"):
             response = decide(client, incident_id, approved=True, action_id=action_id)
+
         assert response.status_code == 500
         assert response.json()["error"]["code"] == "decision_failed"
         assert "/srv/secret" not in response.text and "/srv/secret" in caplog.text
+
         view = client.get(f"/incidents/{incident_id}", headers=as_user("alice")).json()
-        assert view["run_state"] == "failed" and view["last_error_code"] == "decision_error"
-        assert decide(client, incident_id, approved=True, action_id=action_id).status_code == 409
+        assert view["run_state"] == "awaiting_approval"
+        assert view["last_error_code"] is None
     finally:
         shutdown(application)
 
