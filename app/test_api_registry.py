@@ -136,7 +136,7 @@ def test_every_legal_move_can_be_made(registry):
     assert registry.transition("inc-1", ["running"], "finished")
     assert registry.get("inc-1").run_state == "finished"
     assert set(RUN_STATES) == {
-        "queued", "running", "awaiting_approval", "finished", "failed", "interrupted",
+        "queued", "running", "awaiting_approval", "deciding", "finished", "failed", "interrupted",
     }
 
 
@@ -284,3 +284,99 @@ def test_list_involving_treats_the_principal_as_text(registry):
     registry.create("inc-1", "alice", ["bob"])
     assert registry.list_involving("x' OR '1'='1") == []
     assert registry.list_involving('%') == []
+
+
+# ---- the decision claim ----
+
+
+def waiting(registry, name="inc-1"):
+    registry.create(name, "alice", ["bob"])
+    registry.transition(name, ["queued"], "running")
+    registry.transition(name, ["running"], "awaiting_approval")
+
+
+def test_a_decision_claims_a_waiting_incident_and_settles_it_every_legal_way(registry):
+    for new, code in (("awaiting_approval", None), ("finished", None),
+                      ("failed", "decision_error"), ("interrupted", "decision_in_flight")):
+        waiting(registry, f"to-{new}")
+        assert registry.transition(f"to-{new}", ["awaiting_approval"], "deciding")
+        assert registry.get(f"to-{new}").run_state == "deciding"
+        assert registry.transition(f"to-{new}", ["deciding"], new, code)
+        assert registry.get(f"to-{new}").run_state == new
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "finished", "failed", "interrupted"])
+def test_only_a_waiting_incident_can_be_claimed(registry, state):
+    registry.create("inc-1", "alice", [])
+    path = {
+        "queued": [],
+        "running": [("queued", "running")],
+        "finished": [("queued", "running"), ("running", "finished")],
+        "failed": [("queued", "failed")],
+        "interrupted": [("queued", "interrupted")],
+    }[state]
+    for old, new in path:
+        assert registry.transition("inc-1", [old], new, "x_y" if new in ("failed", "interrupted") else None)
+    with pytest.raises(ValueError):
+        registry.transition("inc-1", [state], "deciding")
+
+
+@pytest.mark.parametrize("new", ["running", "queued", "deciding"])
+def test_a_deciding_incident_has_only_the_settling_moves(registry, new):
+    waiting(registry)
+    registry.transition("inc-1", ["awaiting_approval"], "deciding")
+    with pytest.raises(ValueError):
+        registry.transition("inc-1", ["deciding"], new)
+
+
+def test_a_second_claim_on_a_claimed_incident_is_refused_not_an_error(registry):
+    waiting(registry)
+    assert registry.transition("inc-1", ["awaiting_approval"], "deciding") is True
+    assert registry.transition("inc-1", ["awaiting_approval"], "deciding") is False
+    assert registry.get("inc-1").run_state == "deciding"
+
+
+@pytest.mark.parametrize("round_number", range(6))
+def test_only_one_of_many_simultaneous_claims_wins(registry, round_number):
+    waiting(registry)
+    start = threading.Barrier(12)
+    wins = []
+    lock = threading.Lock()
+
+    def claim():
+        start.wait()
+        won = registry.transition("inc-1", ["awaiting_approval"], "deciding")
+        with lock:
+            wins.append(won)
+
+    threads = [threading.Thread(target=claim) for _ in range(12)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert wins.count(True) == 1 and wins.count(False) == 11
+
+
+def test_a_restart_does_not_touch_an_incident_being_decided(registry):
+    waiting(registry)
+    registry.transition("inc-1", ["awaiting_approval"], "deciding")
+    assert registry.mark_interrupted() == 0
+    assert registry.get("inc-1").run_state == "deciding"
+
+
+def test_list_in_state_returns_only_that_state_oldest_first(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    ticks = iter(datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=n) for n in range(50))
+    registry = SqliteIncidentRegistry(tmp_path / "r.db", clock=lambda: next(ticks))
+    for name in ("a", "b", "c"):
+        waiting(registry, name)
+    registry.transition("a", ["awaiting_approval"], "deciding")
+    registry.transition("c", ["awaiting_approval"], "deciding")
+    assert [r.incident_id for r in registry.list_in_state("deciding")] == ["a", "c"]
+    assert [r.incident_id for r in registry.list_in_state("awaiting_approval")] == ["b"]
+    assert registry.list_in_state("finished") == []
+
+
+@pytest.mark.parametrize("state", ["", "done", "DECIDING", None])
+def test_list_in_state_refuses_an_unknown_state(registry, state):
+    with pytest.raises(ValueError):
+        registry.list_in_state(state)

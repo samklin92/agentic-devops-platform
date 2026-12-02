@@ -118,3 +118,20 @@ def test_the_key_file_path_can_come_from_the_environment():
 def test_an_empty_key_file_path_is_refused_rather_than_read_as_none():
     with pytest.raises(ValidationError):
         Settings.from_env({"API_API_KEYS_PATH": ""})
+
+
+# ---- the decision timeout ----
+
+
+def test_the_decision_timeout_defaults_to_thirty_seconds():
+    assert Settings().decision_timeout_seconds == 30
+
+
+def test_the_decision_timeout_can_come_from_the_environment():
+    assert Settings.from_env({"API_DECISION_TIMEOUT_SECONDS": "5"}).decision_timeout_seconds == 5
+
+
+@pytest.mark.parametrize("value", [0, -1, 301, 10_000])
+def test_a_decision_timeout_out_of_range_is_refused(value):
+    with pytest.raises(ValidationError):
+        Settings(decision_timeout_seconds=value)

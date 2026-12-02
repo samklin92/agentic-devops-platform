@@ -5,6 +5,7 @@ settings, registry, runner and scripted investigators, and two apps never
 share state.
 """
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -17,7 +18,9 @@ from app.api.body_limit import BodyLimitMiddleware
 from app.api.errors import install_error_handlers
 from app.api.graph_session import initialize_checkpoint_db
 from app.api.investigators import default_investigators, validate_investigators
+from app.api.reconcile import reconcile_deciding
 from app.api.registry import IncidentRegistry, SqliteIncidentRegistry
+from app.api.routes_decisions import router as decisions_router
 from app.api.routes_incidents import router as incidents_router
 from app.api.runner import BoundedRunner
 from app.api.settings import Settings
@@ -49,6 +52,10 @@ def create_app(
         ended = registry.mark_interrupted()
         if ended:
             logger.warning("Marked %d interrupted run(s) after restart.", ended)
+        # Incidents caught mid-decision are settled from their checkpoints.
+        # On a worker thread: the graph must never run on the event loop.
+        await asyncio.to_thread(
+            reconcile_deciding, registry, settings.checkpoint_db_path, investigators)
         yield
         if owns_runner:
             runner.shutdown()
@@ -74,6 +81,7 @@ def create_app(
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
     install_error_handlers(app)
     app.include_router(incidents_router)
+    app.include_router(decisions_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

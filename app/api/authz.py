@@ -29,6 +29,21 @@ def visible_record(
     return record
 
 
+def authorize_decision(
+    principal: Principal, record: IncidentRecord, *, allow_self_approval: bool
+) -> None:
+    """Raise ApiError(403) unless the principal may decide this incident.
+
+    Needs the approver role and a place in the incident's approvers. With
+    four-eyes approval the creator may not decide, even if listed. Only
+    involved principals get this far, so the reasons reveal nothing.
+    """
+    if "approver" not in principal.roles or principal.id not in record.approvers:
+        raise ApiError(403, "forbidden", "You may not decide this incident.")
+    if principal.id == record.created_by and not allow_self_approval:
+        raise ApiError(403, "forbidden", "The creator of an incident may not decide it.")
+
+
 def validate_approvers(
     approvers: Iterable[str],
     *,

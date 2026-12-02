@@ -25,17 +25,22 @@ RUN_STATES = (
     "queued",
     "running",
     "awaiting_approval",
+    "deciding",
     "finished",
     "failed",
     "interrupted",
 )
 # A restart ends runs that were queued or running. A run waiting for a
-# decision keeps its pause in the checkpoint and survives a restart.
+# decision keeps its pause in the checkpoint and survives a restart. A run
+# that was being decided is reconciled from its checkpoint (reconcile.py).
 RESTART_ENDS = ("queued", "running")
 _ALLOWED: dict[str, frozenset[str]] = {
     "queued": frozenset({"running", "failed", "interrupted"}),
     "running": frozenset({"awaiting_approval", "finished", "failed", "interrupted"}),
-    "awaiting_approval": frozenset({"running", "failed"}),
+    # Moving to `deciding` is the claim on a decision: it succeeds for one
+    # caller only, across threads and processes sharing the file.
+    "awaiting_approval": frozenset({"deciding", "running", "failed"}),
+    "deciding": frozenset({"awaiting_approval", "finished", "failed", "interrupted"}),
     "finished": frozenset(),
     "failed": frozenset(),
     "interrupted": frozenset(),
@@ -78,6 +83,8 @@ class IncidentRegistry(Protocol):
     def list_involving(
         self, principal_id: str, limit: int = 50
     ) -> list[IncidentRecord]: ...
+
+    def list_in_state(self, state: str) -> list[IncidentRecord]: ...
 
     def mark_interrupted(self) -> int: ...
 
@@ -191,6 +198,17 @@ class SqliteIncidentRegistry:
                 "SELECT 1 FROM json_each(incidents.approvers) WHERE value = ?) "
                 "ORDER BY created_at DESC, incident_id DESC LIMIT ?",
                 (principal_id, principal_id, limit),
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def list_in_state(self, state: str) -> list[IncidentRecord]:
+        if state not in RUN_STATES:
+            raise ValueError("Unknown run state.")
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT {self._COLUMNS} FROM incidents WHERE run_state = ? "
+                "ORDER BY created_at, incident_id",
+                (state,),
             ).fetchall()
         return [self._record(row) for row in rows]
 

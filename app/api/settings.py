@@ -25,6 +25,9 @@ class Settings(BaseModel):
     # answers 503 and accepts nothing.
     queue_limit: int = Field(default=8, ge=0, le=1024)
     retry_after_seconds: int = Field(default=5, ge=1, le=3600)
+    # How long a decision request waits for the decision to be applied. Past
+    # this the answer is 202 and the decision carries on in the background.
+    decision_timeout_seconds: int = Field(default=30, ge=1, le=300)
     max_body_bytes: int = Field(default=16_384, ge=1_024, le=1_048_576)
     # The environments an incident may name. Anything else is refused.
     environments: tuple[str, ...] = ("production", "staging", "development")

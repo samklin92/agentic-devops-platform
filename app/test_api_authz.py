@@ -3,7 +3,13 @@ from datetime import datetime, timezone
 import pytest
 
 from app.api.auth import Principal
-from app.api.authz import is_involved, not_found, validate_approvers, visible_record
+from app.api.authz import (
+    authorize_decision,
+    is_involved,
+    not_found,
+    validate_approvers,
+    visible_record,
+)
 from app.api.errors import ApiError
 from app.api.registry import IncidentRecord, SqliteIncidentRegistry
 
@@ -96,3 +102,49 @@ def test_self_approval_can_be_allowed():
 def test_an_empty_directory_refuses_everything():
     with pytest.raises(ApiError):
         approvers(["bob"], known=frozenset())
+
+
+# ---- who may decide ----
+
+
+def decision_attempt(principal, rec=None, self_ok=False):
+    authorize_decision(principal, rec or record(), allow_self_approval=self_ok)
+
+
+def test_an_assigned_approver_may_decide():
+    decision_attempt(Principal("bob", {"approver"}))
+
+
+@pytest.mark.parametrize(
+    "principal",
+    [
+        Principal("bob", {"viewer", "operator"}),      # assigned, but no approver role
+        Principal("carol", {"approver"}),              # approver role, but not assigned
+        Principal("mallory", {"viewer"}),
+    ],
+)
+def test_the_role_and_the_assignment_are_both_needed(principal):
+    with pytest.raises(ApiError) as error:
+        decision_attempt(principal)
+    assert (error.value.status_code, error.value.code) == (403, "forbidden")
+    assert error.value.message == "You may not decide this incident."
+
+
+def test_the_creator_may_not_decide_under_four_eyes_even_when_listed():
+    rec = record(created_by="erin", approvers=("erin", "bob"))
+    with pytest.raises(ApiError) as error:
+        decision_attempt(Principal("erin", {"operator", "approver"}), rec)
+    assert error.value.message == "The creator of an incident may not decide it."
+    decision_attempt(Principal("bob", {"approver"}), rec)
+
+
+def test_the_creator_may_decide_when_self_approval_is_allowed():
+    rec = record(created_by="erin", approvers=("erin",))
+    decision_attempt(Principal("erin", {"approver"}), rec, self_ok=True)
+
+
+def test_the_assignment_check_is_exact():
+    with pytest.raises(ApiError):
+        decision_attempt(Principal("bo", {"approver"}), record(approvers=("bob",)))
+    with pytest.raises(ApiError):
+        decision_attempt(Principal("bobby", {"approver"}), record(approvers=("bob",)))

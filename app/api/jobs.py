@@ -4,7 +4,12 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 
-from app.api.graph_session import awaiting_approval, graph_session, thread_config
+from app.api.graph_session import (
+    awaiting_approval,
+    graph_session,
+    invoke_graph,
+    thread_config,
+)
 from app.api.registry import IncidentRegistry
 from app.state.graph_state import new_platform_state
 from app.state.models import IncidentContext
@@ -31,7 +36,7 @@ def run_incident(
         return
     try:
         with graph_session(checkpoint_db_path, investigators) as graph:
-            graph.invoke(new_platform_state(incident), thread_config(incident_id))
+            invoke_graph(graph, new_platform_state(incident), incident_id)
             snapshot = graph.get_state(thread_config(incident_id))
         end = "awaiting_approval" if awaiting_approval(snapshot) else "finished"
         registry.transition(incident_id, ("running",), end)

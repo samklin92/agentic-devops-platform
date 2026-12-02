@@ -36,6 +36,18 @@ def thread_config(incident_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": incident_id}}
 
 
+# LangGraph saves the next checkpoint in the background by default, so a
+# crash during a step can leave a checkpoint that still says the approval is
+# pending after the action has started. "sync" saves each step before the
+# next one begins, so the checkpoint always says where the run really was.
+DURABILITY = "sync"
+
+
+def invoke_graph(graph: Any, graph_input: Any, incident_id: str) -> Any:
+    """The only way the API runs the graph. Always with synchronous durability."""
+    return graph.invoke(graph_input, thread_config(incident_id), durability=DURABILITY)
+
+
 def initialize_checkpoint_db(path: str | Path) -> None:
     """Create the checkpoint tables once, at startup. Safe to repeat."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)

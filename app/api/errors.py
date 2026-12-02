@@ -46,12 +46,14 @@ class ApiError(Exception):
         code: str,
         message: str,
         headers: Mapping[str, str] | None = None,
+        details: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(code)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.headers = dict(headers or {})
+        self.details = details
 
 
 def error_response(
@@ -92,7 +94,11 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
         return error_response(
-            exc.status_code, exc.code, exc.message, headers=exc.headers
+            exc.status_code,
+            exc.code,
+            exc.message,
+            details=exc.details,
+            headers=exc.headers,
         )
 
     @app.exception_handler(RunnerSaturated)

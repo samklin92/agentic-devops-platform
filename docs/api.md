@@ -1,9 +1,10 @@
 # API layer (Phase 2, milestone 3)
 
 The HTTP API wraps the Supervisor graph. This page describes what exists
-after sub-milestones 3.1 (the foundation), 3.2 (the incident endpoints) and
-3.3a (identity). Later sub-milestones add the decision endpoint (3.3b), rate
-limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
+after sub-milestones 3.1 (the foundation), 3.2 (the incident endpoints),
+3.3a (identity) and 3.3b (the decision endpoint). Later sub-milestones add
+rate limiting and the API audit sink (3.4) and an API safety evaluation
+(3.5).
 
 ## Design decisions
 
@@ -15,7 +16,8 @@ limiting and the API audit sink (3.4) and an API safety evaluation (3.5).
 | Authentication | Static bearer API keys (hashed in configuration), behind an interface that can take OIDC or JWT later. |
 | Approval | Four-eyes by default: the creator of an incident cannot decide it (`allow_self_approval=False`). |
 | Identity | `decided_by` always comes from the authenticated principal, never from the body. |
-| Concurrency | One in-process lock per incident; the API runs as a single process until the PostgreSQL milestone. |
+| Concurrency | A durable claim in the registry (`awaiting_approval` to `deciding`), not an in-process lock. Startup recovery still assumes one process. |
+| Durability | Every graph run uses `durability="sync"`. |
 
 ## What exists in 3.1
 
@@ -39,6 +41,9 @@ needs no credentials.
 | `authz.py` | Per-incident visibility and approver validation. |
 | `schemas.py` | Strict request model and the response views. |
 | `jobs.py` | The job that runs one incident and follows it in the registry. |
+| `decisions.py` | Applies one decision under the claim and settles the registry from the checkpoint. |
+| `reconcile.py` | Classifies a checkpoint and settles incidents left `deciding` at restart. |
+| `routes_decisions.py` | The decision endpoint. |
 | `routes_incidents.py` | The four incident endpoints. |
 
 ### Bounded admission
@@ -217,6 +222,96 @@ the file exactly as the API does, and an invalid file locks everyone out.
 have at least one active key. Opening an incident accepts only those, so an
 approver whose keys are all disabled or expired cannot be assigned.
 
+## The decision endpoint (3.3b)
+
+`POST /incidents/{id}/decision` with `{"approved": bool, "action_id": str, "reason"?: str}`.
+
+Order of checks: authentication (401), visibility (404), authorization
+(403), body (422), capacity (503), claim (409), then the decision runs on a
+worker. A body that is not parseable JSON at all is refused by the
+framework first.
+
+- **Authorization.** The caller must hold the approver role *and* be one of
+  the incident's approvers. With four-eyes approval the creator may not
+  decide, even if listed. Anyone not involved gets the same 404 as for an
+  unknown id.
+- **Identity.** `decided_by` is always the authenticated principal. A body
+  containing `decided_by`, or any key other than `approved`, `action_id` and
+  `reason`, is refused (422) before the graph. Allowed keys pass through with
+  whatever type they have, so a badly typed value reaches the graph and is
+  recorded there as a rejected attempt.
+
+| Answer | When |
+|---|---|
+| 200 with the incident view | The decision was valid and the run completed. |
+| 422 `decision_rejected` with `{code, attempt, attempts_remaining, run_state}` | The graph rejected the decision and asks again. The attempt that exhausts the limit adds `outcome: approval_attempts_exhausted` and `attempts_remaining: 0`, and the incident is finished. |
+| 202 `{incident_id, run_state: "deciding"}` | The decision took longer than `decision_timeout_seconds` (default 30). It carries on in the background; poll the incident. |
+| 409 `decision_in_progress` | Another decision is being applied. |
+| 409 `not_awaiting_approval` | The incident is not waiting for a decision, or its checkpoint showed it was not. |
+| 503 with `Retry-After` | No capacity. Checked before the claim, so the incident keeps waiting. |
+| 500 `decision_failed` | An unexpected failure. The incident is `failed` or `interrupted`, never silently lost. |
+
+### The durable claim
+
+A decision moves the incident `awaiting_approval` to `deciding` with the
+registry's compare-and-set. That succeeds for one caller only, across
+threads **and processes** sharing the file (measured: 8 processes racing, 8
+rounds, one winner each). The claim is taken *before* the checkpoint is
+read, and the checkpoint is inspected while the claim is held, so two
+callers can never independently act on the same approval state. Earlier
+measurements without a claim showed two simultaneous decisions on one
+thread both receiving success while one of them vanished.
+
+The job then settles the registry from what the checkpoint says afterwards:
+
+| Result | Registry |
+|---|---|
+| Invalid decision, attempts left | `deciding` to `awaiting_approval` |
+| Valid rejection, or approval with the simulated execution completed | `deciding` to `finished` |
+| Attempt limit exhausted | `deciding` to `finished` |
+| Checkpoint not waiting when inspected | `deciding` to `finished` or `interrupted`; the graph is not resumed |
+| Unexpected failure, checkpoint untouched and still waiting | `deciding` to `failed` (`decision_error`) |
+| Unexpected failure, run completed anyway | `deciding` to `finished` |
+| Unexpected failure, anything else | `deciding` to `interrupted` |
+
+### Synchronous durability
+
+LangGraph saves the next checkpoint in the background by default. In a
+crash experiment the process was killed inside the execute step and the
+checkpoint still said the approval was pending, which would invite a
+replay and a second execution. With `durability="sync"` each step is saved
+before the next begins, so the checkpoint says where the run really was:
+the approval accepted, the action pending. `invoke_graph` in
+`graph_session.py` is the only place the API runs the graph, and a test
+fails if any other API module calls `invoke`, `stream` or their async forms.
+
+### Reconciling after a restart
+
+At startup, every incident left `deciding` is settled from its checkpoint
+before requests are served:
+
+| Checkpoint says | Registry becomes |
+|---|---|
+| Waiting at the approval step, nothing decided, executed or reported | `awaiting_approval` (the decision was not applied; submit it again) |
+| Completed and reported | `finished` |
+| Approval accepted and execution pending or in progress | `interrupted` (`decision_in_flight`) |
+| Missing, unreadable, or inconsistent | `interrupted` (`checkpoint_missing`, `checkpoint_unreadable`, `checkpoint_inconsistent`) |
+
+Missing evidence is never read as permission, and nothing is ever
+continued automatically: a stale approval must not run unattended after a
+restart. Reconciliation runs on a worker thread because the graph must not
+run on the event loop, and it assumes a single process.
+
+### The crash regression test
+
+`test_api_crash_recovery.py` runs the production decision code in a child
+process that is killed (`os._exit`) inside the execute step. It then checks
+that the checkpoint records the accepted approval and the pending action,
+that a restart hands the incident to a human, that replaying the approval
+through the API answers 409 and executes nothing, and that even a registry
+forced back to `awaiting_approval` cannot replay it, because the checkpoint
+is checked under the claim. It fails if durability is not synchronous.
+
 ## Event-loop guard
 
 The graph is synchronous and its investigators call `asyncio.run`, which
@@ -288,4 +383,9 @@ This was checked, not assumed.
 | `test_api_apikeys` | File validation, authentication, reload, failing closed, logging |
 | `test_api_keys_cli` | The key tool and the committed example |
 | `test_api_identity` | API keys through the real app: roles, revocation, rotation, lockout |
+| `test_api_decide` | The decision endpoint end to end: authorization, every answer, concurrency |
+| `test_api_decisions` | The decision job: outcomes, stale checkpoints, failures, no replay |
+| `test_api_reconcile` | Checkpoint classification and restart reconciliation |
+| `test_api_durability` | Synchronous durability and the single entry point for running the graph |
+| `test_api_crash_recovery` | A killed process, a restart and a replay |
 | `test_api_support` | Shared helpers (test only, no tests of its own) |
