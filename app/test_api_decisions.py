@@ -256,3 +256,78 @@ def test_settling_an_incident_that_moved_on_is_logged_not_fatal(db_path, registr
     assert result.kind == "applied"
     assert "no longer deciding" in caplog.text
     assert registry.get("inc-001").run_state == "interrupted"
+
+
+# ---- a failure inside the approval step must not leave a decision to be replayed ----
+
+
+def failing_approval_step(monkeypatch):
+    monkeypatch.setattr(graph_module, "parse_decision",
+                        lambda raw, pending: (_ for _ in ()).throw(RuntimeError("failed in the step")))
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (("bob", {"approved": True}), ("carol", {"approved": False})),
+        (("bob", {"approved": True}), ("carol", {"approved": "yes"})),
+        (("bob", {"approved": False}), ("carol", {"approved": True})),
+    ],
+)
+def test_a_decision_that_failed_inside_the_step_is_never_applied_in_place_of_the_next(
+    db_path, registry, monkeypatch, first, second
+):
+    action_id = waiting(db_path, registry)
+    failing_approval_step(monkeypatch)
+    result = decide(db_path, registry, action_id, who=first[0], **first[1])
+    monkeypatch.undo()
+
+    # Not waiting any more: the framework holds the first decision.
+    assert (result.kind, result.run_state, result.code) == ("failed", "interrupted", "resume_pending")
+    record = registry.get("inc-001")
+    assert (record.run_state, record.last_error_code) == ("interrupted", "resume_pending")
+
+    # The claim cannot be taken again, so no second decision can reach the graph.
+    assert not registry.transition("inc-001", ["awaiting_approval"], "deciding")
+    values = saved(db_path).values
+    assert values["approval"] is None and values["execution"] is None
+    events = [e.event for e in values["audit_log"]]
+    assert events.count("approval_granted") == 0 and events.count("approval_rejected") == 0
+    assert events.count("execution_simulated") == 0
+
+
+def test_a_stale_registry_cannot_get_a_second_decision_past_a_stored_one(db_path, registry, monkeypatch):
+    """Even if the registry wrongly allowed a new claim, the checkpoint check refuses it."""
+    action_id = waiting(db_path, registry)
+    failing_approval_step(monkeypatch)
+    decide(db_path, registry, action_id, who="bob", approved=True)
+    monkeypatch.undo()
+    with registry._connect() as connection:
+        connection.execute("UPDATE incidents SET run_state = 'deciding'")
+    calls = []
+    monkeypatch.setattr(decisions, "invoke_graph", lambda *a, **k: calls.append(1))
+
+    second = decide(db_path, registry, action_id, who="carol", approved=False)
+
+    assert (second.kind, second.run_state, second.code) == ("stale", "interrupted", "resume_pending")
+    assert calls == []
+    assert saved(db_path).values["approval"] is None
+
+
+def test_a_failure_before_anything_was_stored_is_still_safely_retryable(db_path, registry, monkeypatch):
+    """Retry stays possible when the evidence shows nothing was stored at all."""
+    action_id = waiting(db_path, registry)
+    real = decisions.invoke_graph
+    monkeypatch.setattr(decisions, "invoke_graph",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not even start")))
+    first = decide(db_path, registry, action_id, who="bob", approved=True)
+    assert (first.kind, first.run_state) == ("failed", "awaiting_approval")
+    monkeypatch.setattr(decisions, "invoke_graph", real)
+
+    assert registry.transition("inc-001", ["awaiting_approval"], "deciding")
+    second = decide(db_path, registry, action_id, who="carol", approved=False)
+
+    # The second decision is the one that is recorded.
+    assert (second.kind, second.run_state, second.outcome) == ("applied", "finished", "action_rejected")
+    approval = saved(db_path).values["approval"]
+    assert (approval.status, approval.decided_by) == ("rejected", "carol")

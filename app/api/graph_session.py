@@ -10,6 +10,7 @@ start on one: the graph belongs on a runner thread, never in a handler.
 import asyncio
 import sqlite3
 from collections.abc import Iterator, Mapping
+from typing import NamedTuple
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,31 @@ def graph_session(
         yield build_supervisor_graph(investigators, saver)
     finally:
         connection.close()
+
+
+# The one write a clean waiting checkpoint holds: the approval request itself.
+INTERRUPT_CHANNEL = "__interrupt__"
+
+
+class SavedCheckpoint(NamedTuple):
+    """A snapshot and the channels of the writes LangGraph holds for its step.
+
+    The writes matter because the snapshot alone can look untouched while the
+    framework holds a decision it stored (`__resume__`) or an error it
+    recorded (`__error__`) from an attempt that failed. The next decision for
+    the same step would then be answered with that stored one.
+    """
+
+    snapshot: Any
+    writes: tuple[str, ...]
+
+
+def read_checkpoint(graph: Any, incident_id: str) -> SavedCheckpoint:
+    config = thread_config(incident_id)
+    snapshot = graph.get_state(config)
+    saved = graph.checkpointer.get_tuple(config)
+    writes = () if saved is None else tuple(c for _, c, _ in (saved.pending_writes or ()))
+    return SavedCheckpoint(snapshot, writes)
 
 
 def awaiting_approval(snapshot: Any) -> bool:

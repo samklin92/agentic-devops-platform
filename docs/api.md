@@ -270,7 +270,8 @@ The job then settles the registry from what the checkpoint says afterwards:
 | Valid rejection, or approval with the simulated execution completed | `deciding` to `finished` |
 | Attempt limit exhausted | `deciding` to `finished` |
 | Checkpoint not waiting when inspected | `deciding` to `finished` or `interrupted`; the graph is not resumed |
-| Unexpected failure, checkpoint untouched and still waiting | `deciding` to `awaiting_approval` (`decision_error`); a fresh decision claim is required to retry |
+| Unexpected failure, checkpoint still waiting with nothing stored for the step | `deciding` to `awaiting_approval`; a fresh decision claim is required to retry |
+| Unexpected failure, checkpoint looks untouched but the framework stored the decision or an error | `deciding` to `interrupted` (`resume_pending`) |
 | Unexpected failure, run completed anyway | `deciding` to `finished` |
 | Unexpected failure, anything else | `deciding` to `interrupted` |
 
@@ -285,6 +286,26 @@ the approval accepted, the action pending. `invoke_graph` in
 `graph_session.py` is the only place the API runs the graph, and a test
 fails if any other API module calls `invoke`, `stream` or their async forms.
 
+### A stored decision is not "waiting"
+
+When a decision fails with an exception inside the approval step, the
+saved state still looks untouched, but LangGraph keeps the decision it was
+given (`__resume__`) and the error (`__error__`) as pending writes for that
+step. The next decision for the same step is then answered with the stored
+one. Measured: bob's approval failed inside the step, the incident went
+back to waiting, carol rejected, and the graph recorded **bob's approval and
+executed the action**, answering carol as if her rejection had been applied.
+
+So "waiting and untouched" is judged on the state **and** on the pending
+writes. A clean waiting checkpoint holds exactly one write, the approval
+request (`__interrupt__`). Anything more, checked both before a decision is
+resumed and when an incident is settled after a failure or a restart, means
+the incident is `interrupted` with `resume_pending` and goes to a human.
+Retrying stays possible when nothing was stored, for example when the
+failure came before the graph started. A process killed inside the approval
+step stores nothing, so that case settles safely; a test pins the invariant
+that no other decision is ever applied in place of the one submitted.
+
 ### Reconciling after a restart
 
 At startup, every incident left `deciding` is settled from its checkpoint
@@ -292,7 +313,8 @@ before requests are served:
 
 | Checkpoint says | Registry becomes |
 |---|---|
-| Waiting at the approval step, nothing decided, executed or reported | `awaiting_approval` (the decision was not applied; submit it again) |
+| Waiting at the approval step, nothing decided, executed or reported, and nothing stored for the step except the approval request | `awaiting_approval` (the decision was not applied; submit it again) |
+| Waiting, but the framework holds a stored decision or error for the step | `interrupted` (`resume_pending`) |
 | Completed and reported | `finished` |
 | Approval accepted and execution pending or in progress | `interrupted` (`decision_in_flight`) |
 | Missing, unreadable, or inconsistent | `interrupted` (`checkpoint_missing`, `checkpoint_unreadable`, `checkpoint_inconsistent`) |

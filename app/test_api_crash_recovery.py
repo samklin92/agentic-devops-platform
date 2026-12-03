@@ -33,15 +33,19 @@ REPO = Path(__file__).resolve().parent.parent
 INVESTIGATORS = {"kubernetes": FakeInvestigator(crash_loop_finding())}
 
 
-def kill_during_the_decision(tmp_path, incident_id, action_id):
-    """Run the production decision code in a child that dies inside execute."""
+KILL_IN_EXECUTE = "G.ExecutionRecord = lambda **kwargs: os._exit(3)      # killed inside the execute step"
+KILL_IN_APPROVAL = "G.parse_decision = lambda raw, pending: os._exit(3)   # killed inside the approval step"
+
+
+def kill_during_the_decision(tmp_path, incident_id, action_id, kill=KILL_IN_EXECUTE):
+    """Run the production decision code in a child that dies inside a step."""
     script = textwrap.dedent(f"""
         import os, sys
         sys.path.insert(0, {str(REPO)!r})
         import app.supervisor.graph as G
         from app.api.decisions import apply_decision, build_payload
         from app.api.registry import SqliteIncidentRegistry
-        G.ExecutionRecord = lambda **kwargs: os._exit(3)      # killed inside the execute step
+        {kill}
         registry = SqliteIncidentRegistry({str(tmp_path / "registry.sqlite")!r})
         assert registry.transition({incident_id!r}, ["awaiting_approval"], "deciding")
         apply_decision(
@@ -53,6 +57,17 @@ def kill_during_the_decision(tmp_path, incident_id, action_id):
     """)
     env = {**os.environ, "PYTHONPATH": str(REPO)}
     return subprocess.run([sys.executable, "-c", script], env=env, cwd=REPO).returncode
+
+
+def approval_step_kill_case(tmp_path):
+    app = make_app(tmp_path)
+    client = make_client(app)
+    incident_id = client.post("/incidents", json=create_body(approvers=["bob", "carol"]),
+                              headers=as_user("alice")).json()["incident_id"]
+    action_id = wait_for(client, "alice", incident_id, {"awaiting_approval"})["proposed_action"]["action_id"]
+    shutdown(app)
+    assert kill_during_the_decision(tmp_path, incident_id, action_id, KILL_IN_APPROVAL) == 3
+    return incident_id, action_id
 
 
 @pytest.fixture
@@ -154,3 +169,32 @@ def test_even_a_registry_that_wrongly_says_waiting_cannot_replay_the_approval(cr
     assert events.count("approval_granted") == 1
     assert events.count("execution_simulated") == 0 and snapshot.values["execution"] is None
     assert snapshot.next == ("execute",)
+
+
+def test_a_kill_inside_the_approval_step_can_never_apply_the_wrong_decision(tmp_path):
+    """Bob's approval was being applied when the process died; carol then rejects.
+
+    Whatever state the restart settles on, carol's decision is either the one
+    recorded or it is refused. Bob's approval must never be applied in its place.
+    """
+    incident_id, action_id = approval_step_kill_case(tmp_path)
+    app = restart(tmp_path)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            settled = app.state.registry.get(incident_id).run_state
+            assert settled in ("awaiting_approval", "interrupted")
+            response = client.post(
+                f"/incidents/{incident_id}/decision",
+                json={"approved": False, "action_id": action_id}, headers=as_user("carol"))
+            if settled == "awaiting_approval":
+                assert response.status_code == 200
+                approval = response.json()["approval"]
+                assert (approval["status"], approval["decided_by"]) == ("rejected", "carol")
+            else:
+                assert response.status_code == 409
+    finally:
+        app.state.runner.shutdown()
+    snapshot = checkpoint(tmp_path, incident_id)
+    assert audit_events(snapshot).count("approval_granted") == 0
+    assert audit_events(snapshot).count("execution_simulated") == 0
+    assert snapshot.values["execution"] is None

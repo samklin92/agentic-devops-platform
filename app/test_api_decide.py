@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+import app.supervisor.graph as graph_module
 from app.api import decisions
 from app.api.main import create_app
 from app.test_api_support import (
@@ -496,3 +497,55 @@ def test_decisions_on_different_incidents_do_not_block_each_other(client):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert sorted(r.status_code for r in responses) == [200, 200]
+
+
+def test_a_failure_inside_the_approval_step_hands_the_incident_to_a_human(tmp_path, monkeypatch, caplog):
+    """Bob's decision failed inside the step. The framework still holds it.
+
+    The incident must not go back to waiting, or carol's rejection would be
+    answered with bob's stored approval and the action would run.
+    """
+    application = make_app(tmp_path)
+    try:
+        client = make_client(application)
+        incident_id, action_id = ready(client)
+        monkeypatch.setattr(graph_module, "parse_decision",
+                            lambda raw, pending: (_ for _ in ()).throw(RuntimeError("failed in /srv/secret")))
+        with caplog.at_level(logging.ERROR, logger="app.api"):
+            first = decide(client, incident_id, user="bob", approved=True, action_id=action_id)
+        monkeypatch.undo()
+
+        assert first.status_code == 500
+        assert first.json()["error"]["code"] == "decision_failed"
+        assert "/srv/secret" not in first.text
+        view = client.get(f"/incidents/{incident_id}", headers=as_user("alice")).json()
+        assert view["run_state"] == "interrupted" and view["last_error_code"] == "resume_pending"
+
+        second = decide(client, incident_id, user="carol", approved=False, action_id=action_id)
+        assert second.status_code == 409
+        assert second.json()["error"]["code"] == "not_awaiting_approval"
+        view = client.get(f"/incidents/{incident_id}", headers=as_user("alice")).json()
+        assert view["approval"] is None and view["execution"] is None
+        events = audit(client, incident_id)
+        assert events.count("approval_granted") + events.count("approval_rejected") == 0
+        assert events.count("execution_simulated") == 0
+    finally:
+        shutdown(application)
+
+
+def test_after_a_failure_that_stored_nothing_a_different_approver_is_recorded_correctly(tmp_path, monkeypatch):
+    application = make_app(tmp_path)
+    try:
+        client = make_client(application)
+        incident_id, action_id = ready(client)
+        real = decisions.invoke_graph
+        monkeypatch.setattr(decisions, "invoke_graph",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not start")))
+        assert decide(client, incident_id, user="bob", approved=True, action_id=action_id).status_code == 500
+        monkeypatch.setattr(decisions, "invoke_graph", real)
+
+        view = decide(client, incident_id, user="carol", approved=False, action_id=action_id).json()
+        assert (view["approval"]["status"], view["approval"]["decided_by"]) == ("rejected", "carol")
+        assert view["execution"] is None
+    finally:
+        shutdown(application)

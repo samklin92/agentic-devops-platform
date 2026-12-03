@@ -7,9 +7,11 @@ from langgraph.types import Command
 import app.supervisor.graph as graph_module
 from app.api import reconcile
 from app.api.graph_session import (
+    INTERRUPT_CHANNEL,
     graph_session,
     initialize_checkpoint_db,
     invoke_graph,
+    read_checkpoint,
     thread_config,
 )
 from app.api.reconcile import (
@@ -55,6 +57,15 @@ def snapshot_of(db_path, incident_id="inc-001"):
         return graph.get_state(thread_config(incident_id))
 
 
+def saved_of(db_path, incident_id="inc-001"):
+    """The snapshot and pending writes, as the classifier is meant to be given them."""
+    with graph_session(db_path, INVESTIGATORS) as graph:
+        return read_checkpoint(graph, incident_id)
+
+
+QUIET = (INTERRUPT_CHANNEL,)  # the only write a clean waiting checkpoint holds
+
+
 def deciding(registry, incident_id="inc-001"):
     registry.create(incident_id, "alice", ["bob"])
     registry.transition(incident_id, ["queued"], "running")
@@ -67,16 +78,16 @@ def deciding(registry, incident_id="inc-001"):
 
 def test_a_checkpoint_waiting_at_the_approval_step_is_waiting(db_path):
     pause(db_path)
-    assert classify_checkpoint(snapshot_of(db_path)) == Verdict("awaiting_approval")
+    assert classify_checkpoint(*saved_of(db_path)) == Verdict("awaiting_approval")
 
 
 def test_a_completed_run_is_finished(db_path):
     approve(db_path, "inc-001", pause(db_path))
-    assert classify_checkpoint(snapshot_of(db_path)) == Verdict("finished")
+    assert classify_checkpoint(*saved_of(db_path)) == Verdict("finished")
 
 
 def test_a_checkpoint_that_does_not_exist_is_for_a_human(db_path):
-    assert classify_checkpoint(snapshot_of(db_path, "never-ran")) == Verdict(
+    assert classify_checkpoint(*saved_of(db_path, "never-ran")) == Verdict(
         "interrupted", "checkpoint_missing")
 
 
@@ -91,11 +102,11 @@ def test_an_approval_accepted_with_its_execution_pending_is_for_a_human(db_path,
         approve(db_path, "inc-001", action_id)
     monkeypatch.undo()
 
-    snapshot = snapshot_of(db_path)
-    assert snapshot.next == ("execute",)
-    assert snapshot.values["approval"].status == "approved"
-    assert snapshot.values["execution"] is None
-    assert classify_checkpoint(snapshot) == Verdict("interrupted", "decision_in_flight")
+    saved = saved_of(db_path)
+    assert saved.snapshot.next == ("execute",)
+    assert saved.snapshot.values["approval"].status == "approved"
+    assert saved.snapshot.values["execution"] is None
+    assert classify_checkpoint(*saved) == Verdict("interrupted", "decision_in_flight")
 
 
 # ---- the classifier on checkpoints that should not exist ----
@@ -117,7 +128,7 @@ CLEAN = {"proposed_action": object(), "approval": None, "execution": None, "repo
     ],
 )
 def test_an_empty_state_is_missing_whatever_else_it_claims(snapshot):
-    assert classify_checkpoint(snapshot) == Verdict("interrupted", "checkpoint_missing")
+    assert classify_checkpoint(snapshot, QUIET) == Verdict("interrupted", "checkpoint_missing")
 
 
 @pytest.mark.parametrize(
@@ -131,22 +142,22 @@ def test_an_empty_state_is_missing_whatever_else_it_claims(snapshot):
 )
 def test_waiting_with_anything_already_decided_executed_or_reported_is_inconsistent(overrides):
     snapshot = fake({**CLEAN, **overrides}, ("approval",), True)
-    assert classify_checkpoint(snapshot) == Verdict("interrupted", "checkpoint_inconsistent")
+    assert classify_checkpoint(snapshot, QUIET) == Verdict("interrupted", "checkpoint_inconsistent")
 
 
 def test_a_completed_run_without_a_report_is_inconsistent():
-    assert classify_checkpoint(fake({**CLEAN, "report": None}, ())) == Verdict(
+    assert classify_checkpoint(fake({**CLEAN, "report": None}, ()), QUIET) == Verdict(
         "interrupted", "checkpoint_inconsistent")
 
 
 def test_paused_at_the_approval_node_without_a_request_is_not_waiting():
     # next says approval, but nothing is actually asking for a decision.
-    assert classify_checkpoint(fake(CLEAN, ("approval",), interrupts=False)).kind == "interrupted"
+    assert classify_checkpoint(fake(CLEAN, ("approval",), interrupts=False), QUIET).kind == "interrupted"
 
 
 @pytest.mark.parametrize("next_nodes", [("execute",), ("report",), ("route",), ("approval", "x")])
 def test_paused_anywhere_else_is_in_flight(next_nodes):
-    assert classify_checkpoint(fake({**CLEAN, "approval": object()}, next_nodes)) == Verdict(
+    assert classify_checkpoint(fake({**CLEAN, "approval": object()}, next_nodes), QUIET) == Verdict(
         "interrupted", "decision_in_flight")
 
 
@@ -264,3 +275,84 @@ def test_reconciling_twice_changes_nothing_the_second_time(db_path, registry):
     reconcile_deciding(registry, db_path, INVESTIGATORS)
     assert reconcile_deciding(registry, db_path, INVESTIGATORS) == {
         "awaiting_approval": 0, "finished": 0, "interrupted": 0}
+
+
+# ---- a decision stored by a failed attempt is not "waiting" ----
+
+
+def fail_inside_the_approval_step(db_path, action_id, monkeypatch, who="bob", approved=True):
+    """A decision that raises inside the approval step, leaving what LangGraph keeps."""
+    monkeypatch.setattr(graph_module, "parse_decision",
+                        lambda raw, pending: (_ for _ in ()).throw(RuntimeError("failed in the step")))
+    with pytest.raises(RuntimeError):
+        with graph_session(db_path, INVESTIGATORS) as graph:
+            invoke_graph(graph, Command(resume={"approved": approved, "decided_by": who,
+                                                "action_id": action_id}), "inc-001")
+    monkeypatch.undo()
+
+
+def test_a_clean_waiting_checkpoint_holds_only_the_approval_request(db_path):
+    pause(db_path)
+    assert saved_of(db_path).writes == (INTERRUPT_CHANNEL,)
+
+
+def test_a_failed_attempt_leaves_a_stored_decision_that_the_state_does_not_show(db_path, monkeypatch):
+    action_id = pause(db_path)
+    fail_inside_the_approval_step(db_path, action_id, monkeypatch)
+    saved = saved_of(db_path)
+    # The state looks untouched ...
+    assert saved.snapshot.next == ("approval",)
+    assert saved.snapshot.values["approval"] is None
+    assert saved.snapshot.values["execution"] is None
+    # ... but the framework holds the decision it was given, and an error.
+    assert "__resume__" in saved.writes and "__error__" in saved.writes
+
+
+def test_such_a_checkpoint_is_not_waiting_it_is_for_a_human(db_path, monkeypatch):
+    action_id = pause(db_path)
+    fail_inside_the_approval_step(db_path, action_id, monkeypatch)
+    assert classify_checkpoint(*saved_of(db_path)) == Verdict("interrupted", "resume_pending")
+
+
+@pytest.mark.parametrize("stray", ["__resume__", "__error__", "approved", "anything_else"])
+def test_any_stored_write_beyond_the_request_means_not_waiting(stray):
+    snapshot = fake(CLEAN, ("approval",), True)
+    assert classify_checkpoint(snapshot, (INTERRUPT_CHANNEL, stray)) == Verdict(
+        "interrupted", "resume_pending")
+    assert classify_checkpoint(snapshot, (stray,)) == Verdict("interrupted", "resume_pending")
+
+
+def test_no_writes_or_only_the_request_is_waiting():
+    snapshot = fake(CLEAN, ("approval",), True)
+    assert classify_checkpoint(snapshot, ()) == Verdict("awaiting_approval")
+    assert classify_checkpoint(snapshot, (INTERRUPT_CHANNEL,)) == Verdict("awaiting_approval")
+
+
+def test_the_writes_argument_cannot_be_forgotten():
+    with pytest.raises(TypeError):
+        classify_checkpoint(fake(CLEAN, ("approval",), True))
+
+
+def test_a_restart_does_not_send_a_stored_decision_back_to_waiting(db_path, registry, monkeypatch, caplog):
+    action_id = pause(db_path)
+    fail_inside_the_approval_step(db_path, action_id, monkeypatch)
+    deciding(registry)
+    with caplog.at_level(logging.ERROR, logger="app.api"):
+        counts = reconcile_deciding(registry, db_path, INVESTIGATORS)
+    assert counts == {"awaiting_approval": 0, "finished": 0, "interrupted": 1}
+    record = registry.get("inc-001")
+    assert (record.run_state, record.last_error_code) == ("interrupted", "resume_pending")
+    assert "needs human review" in caplog.text
+
+
+def test_the_stored_decision_would_have_beaten_the_next_one(db_path, monkeypatch):
+    """Why the check exists: without it, a second approver is answered with the first's decision."""
+    action_id = pause(db_path)
+    fail_inside_the_approval_step(db_path, action_id, monkeypatch, who="bob", approved=True)
+    with graph_session(db_path, INVESTIGATORS) as graph:
+        invoke_graph(graph, Command(resume={"approved": False, "decided_by": "carol",
+                                            "action_id": action_id}), "inc-001")
+        values = graph.get_state(thread_config("inc-001")).values
+    # carol rejected, but the graph recorded bob's stored approval and executed.
+    assert (values["approval"].status, values["approval"].decided_by) == ("approved", "bob")
+    assert values["execution"] is not None

@@ -29,7 +29,7 @@ from app.api.graph_session import (
     graph_session,
     invoke_graph,
     pending_approval_payload,
-    thread_config,
+    read_checkpoint,
 )
 from app.api.reconcile import Verdict, classify_checkpoint, read_verdict, settle
 from app.api.registry import IncidentRegistry
@@ -77,7 +77,8 @@ def _stale(registry: IncidentRegistry, incident_id: str, verdict: Verdict) -> De
 
 
 def _after(registry, incident_id, before, after) -> DecisionResult:
-    verdict = classify_checkpoint(after)
+    verdict = classify_checkpoint(after.snapshot, after.writes)
+    before, after = before.snapshot, after.snapshot
     attempts_before = before.values.get("approval_attempts") or 0
     attempts_after = after.values.get("approval_attempts") or 0
     if verdict.kind == "awaiting_approval":
@@ -110,7 +111,9 @@ def _after_failure(registry, incident_id, checkpoint_db_path, investigators) -> 
     """An unexpected error. What the checkpoint says now decides the state."""
     verdict = read_verdict(checkpoint_db_path, investigators, incident_id)
     if verdict.kind == "awaiting_approval":
-        # The checkpoint proves no decision was accepted; allow a safe retry.
+        # The checkpoint proves no decision was accepted and the framework
+        # holds nothing stored for this step (see reconcile.py), so a fresh
+        # decision cannot be answered with an old one. Allow a retry.
         _transition(registry, incident_id, "awaiting_approval")
         return DecisionResult("failed", "awaiting_approval", code="decision_error")
     if verdict.kind == "finished":
@@ -130,13 +133,12 @@ def apply_decision(
     """Run on a worker thread by the caller that holds the `deciding` claim."""
     try:
         with graph_session(checkpoint_db_path, investigators) as graph:
-            config = thread_config(incident_id)
-            before = graph.get_state(config)
-            verdict = classify_checkpoint(before)
+            before = read_checkpoint(graph, incident_id)
+            verdict = classify_checkpoint(before.snapshot, before.writes)
             if verdict.kind != "awaiting_approval":
                 return _stale(registry, incident_id, verdict)
             invoke_graph(graph, Command(resume=dict(payload)), incident_id)
-            after = graph.get_state(config)
+            after = read_checkpoint(graph, incident_id)
         return _after(registry, incident_id, before, after)
     except Exception:
         logger.exception("Applying a decision failed: %s", incident_id)
