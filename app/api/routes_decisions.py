@@ -13,11 +13,13 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.api.audit import emit_event
 from app.api.auth import Principal, current_principal
 from app.api.authz import authorize_decision, visible_record
 from app.api.decisions import ALLOWED_KEYS, DecisionResult, apply_decision, build_payload
 from app.api.errors import ApiError
 from app.api.graph_session import read_state
+from app.api.ratelimit import rate_limited
 from app.api.registry import IncidentRecord
 from app.api.schemas import CreatedIncident, IncidentView, build_incident_view
 
@@ -38,6 +40,13 @@ def deciding_record(
     record: IncidentRecord = Depends(visible_incident),
     principal: Principal = Depends(current_principal),
 ) -> IncidentRecord:
+    # After visibility, so unknown or invisible ids never create a bucket; before
+    # authorization, so a caller who may not decide cannot hammer the endpoint.
+    retry = request.app.state.limiters.decision.consume((principal.id, record.incident_id))
+    if retry is not None:
+        emit_event(request, "rate_limited", bucket="decision",
+                   retry_after=retry, status=429)
+        raise rate_limited(retry, audited=True)
     authorize_decision(
         principal, record,
         allow_self_approval=request.app.state.settings.allow_self_approval,
@@ -53,7 +62,19 @@ def _check_keys(body: dict[str, Any]) -> None:
         )
 
 
+def _audited(error: ApiError) -> ApiError:
+    error.audited = True
+    return error
+
+
 def _answer(request: Request, record: IncidentRecord, result: DecisionResult):
+    asked_again = result.kind in ("rejected", "exhausted")
+    emit_event(
+        request, "decision_outcome", decision=result.kind, run_state=result.run_state,
+        outcome=result.outcome, code=result.code,
+        attempt=result.attempt if asked_again else None,
+        attempts_remaining=result.attempts_remaining if asked_again else None,
+    )
     if result.kind == "applied":
         state = request.app.state
         values, pending = read_state(
@@ -69,10 +90,13 @@ def _answer(request: Request, record: IncidentRecord, result: DecisionResult):
         }
         if result.outcome:
             detail["outcome"] = result.outcome
-        raise ApiError(422, "decision_rejected", "The decision was not valid.", details=[detail])
+        raise _audited(ApiError(
+            422, "decision_rejected", "The decision was not valid.", details=[detail]))
     if result.kind == "stale":
-        raise ApiError(409, "not_awaiting_approval", "The incident is not waiting for a decision.")
-    raise ApiError(500, "decision_failed", "The decision could not be completed. Check the incident.")
+        raise _audited(ApiError(
+            409, "not_awaiting_approval", "The incident is not waiting for a decision."))
+    raise _audited(ApiError(
+        500, "decision_failed", "The decision could not be completed. Check the incident."))
 
 
 @router.post("/incidents/{incident_id}/decision", response_model=IncidentView)
@@ -106,6 +130,7 @@ def decide(
     try:
         result = future.result(timeout=state.settings.decision_timeout_seconds)
     except FutureTimeout:
+        emit_event(request, "decision_outcome", decision="timeout", run_state="deciding")
         return JSONResponse(
             status_code=202,
             content=CreatedIncident(incident_id=incident_id, run_state="deciding").model_dump(),

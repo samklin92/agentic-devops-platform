@@ -11,6 +11,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 
+from app.api.audit import emit_event
 from app.api.auth import Principal, current_principal, require_role
 from app.api.authz import validate_approvers, visible_record
 from app.api.errors import ApiError
@@ -77,6 +78,7 @@ def create_incident(
             incident,
         ),
     )
+    emit_event(request, "incident_created", incident_id=incident_id, run_state="queued")
     response.headers["Location"] = f"/incidents/{incident_id}"
     return CreatedIncident(incident_id=incident_id, run_state="queued")
 

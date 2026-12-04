@@ -2,8 +2,8 @@
 
 The HTTP API wraps the Supervisor graph. This page describes what exists
 after sub-milestones 3.1 (the foundation), 3.2 (the incident endpoints),
-3.3a (identity) and 3.3b (the decision endpoint). Later sub-milestones add
-rate limiting and the API audit sink (3.4) and an API safety evaluation
+3.3a (identity), 3.3b (the decision endpoint) and 3.4 (rate limiting and
+the API audit log). The remaining sub-milestone is an API safety evaluation
 (3.5).
 
 ## Design decisions
@@ -18,6 +18,7 @@ rate limiting and the API audit sink (3.4) and an API safety evaluation
 | Identity | `decided_by` always comes from the authenticated principal, never from the body. |
 | Concurrency | A durable claim in the registry (`awaiting_approval` to `deciding`), not an in-process lock. Startup recovery still assumes one process. |
 | Durability | Every graph run uses `durability="sync"`. |
+| Limits | In-memory token buckets, so the server runs **one process**. |
 
 ## What exists in 3.1
 
@@ -44,6 +45,10 @@ needs no credentials.
 | `decisions.py` | Applies one decision under the claim and settles the registry from the checkpoint. |
 | `reconcile.py` | Classifies a checkpoint and settles incidents left `deciding` at restart. |
 | `routes_decisions.py` | The decision endpoint. |
+| `ratelimit.py` | Token buckets with bounded storage, the three limiters and client address normalisation. |
+| `audit.py` | The audit event builder, the sink interface and the fail-open emit. |
+| `requestid.py` | The server-made request id. |
+| `serve.py` | `python -m app.api.serve` and the uvicorn configuration. |
 | `routes_incidents.py` | The four incident endpoints. |
 
 ### Bounded admission
@@ -226,9 +231,9 @@ approver whose keys are all disabled or expired cannot be assigned.
 
 `POST /incidents/{id}/decision` with `{"approved": bool, "action_id": str, "reason"?: str}`.
 
-Order of checks: authentication (401), visibility (404), authorization
-(403), body (422), capacity (503), claim (409), then the decision runs on a
-worker. A body that is not parseable JSON at all is refused by the
+Order of checks: authentication (401), the principal's rate limit (429),
+visibility (404), the decision rate limit (429), authorization (403), body
+(422), capacity (503), claim (409), then the decision runs on a worker. A body that is not parseable JSON at all is refused by the
 framework first.
 
 - **Authorization.** The caller must hold the approver role *and* be one of
@@ -334,6 +339,117 @@ through the API answers 409 and executes nothing, and that even a registry
 forced back to `awaiting_approval` cannot replay it, because the checkpoint
 is checked under the claim. It fails if durability is not synchronous.
 
+## Rate limiting and the audit log (3.4)
+
+### Three limiters
+
+| Limiter | Keyed by | Default | Charged when |
+|---|---|---|---|
+| Failed authentication | client address | 10 a minute | a request fails authentication |
+| Principal | authenticated principal | 120 a minute | every authenticated request |
+| Decision | principal and incident | 10 a minute | every decision request for a visible incident |
+
+Each is a token bucket as large as its per-minute figure that refills
+continuously. A refusal is `429` with `Retry-After` (whole seconds, at
+least 1), a fixed body and no other headers. No limit can be switched off:
+each setting is at least 1.
+
+| Request | Answer |
+|---|---|
+| Failed authentication, budget available | 401 |
+| Failed authentication, budget exhausted | 429 |
+| Valid authentication, address budget exhausted | proceeds: valid logins are never charged to, or refused because of, an address |
+| Valid authentication, principal budget exhausted | 429 |
+
+A shared address (a corporate network, NAT, a proxy that hides clients)
+therefore cannot lock legitimate users out; at worst their mistyped
+attempts are refused sooner. Guessing a 256-bit token is infeasible either
+way, so this limiter exists to stop floods and credential stuffing.
+
+The decision bucket is checked after visibility, so unknown or invisible
+incident ids never create a bucket, and before authorization, so a caller
+who may not decide cannot hammer the endpoint. `/health` is not limited.
+
+### Storage is bounded
+
+Each limiter owns its table, so a flood of one kind of key cannot push out
+another's. Full buckets are swept at most once a minute, which loses
+nothing because a full bucket equals a missing one. A hard cap evicts the
+least recently used bucket (10,000 clients; 10,000 keys for each of the
+other two). Failed authentication is keyed by an address the caller
+controls, which is where the cap matters.
+
+### Who is the client?
+
+The app does not parse `X-Forwarded-For`. It reads `request.client.host`,
+validates it with `ipaddress`, treats IPv4-mapped IPv6 as IPv4, groups other
+IPv6 by /64 (one subscriber holds a whole /64) and puts anything that is not
+an address in one shared `unknown` bucket. Trust in forwarded headers is
+uvicorn's, and was measured:
+
+| Situation | Address the app sees |
+|---|---|
+| No proxy trusted, a direct caller spoofs the header | The caller's real address |
+| One trusted proxy that appended the real client | The real client |
+| One trusted proxy, caller pre-filled the header | The real client (uvicorn takes the rightmost untrusted entry) |
+| Trust everything (`*`) | Whatever the caller wrote |
+| Trusted proxy sending a malformed header | The malformed string, hence the validation above |
+
+uvicorn's own default is to trust `127.0.0.1`, which is why
+`build_server_config` always sets `proxy_headers` explicitly, and why `*` is
+refused in settings and by the server.
+
+### The audit log
+
+One JSON line per event, to the logger `app.api.audit`. It records what
+happens at the API boundary; the checkpointed audit log stays the authority
+for what happened to an incident.
+
+| Event | When |
+|---|---|
+| `authentication_failed` | a request failed authentication within the address budget |
+| `rate_limited` | a limiter refused a request; `bucket` is `auth_failures`, `principal` or `decision` |
+| `request_rejected` | any other refusal, with `status`, `code` and a fixed `reason` where there is one (`role_required`, `not_approver`, `creator_excluded`, `not_visible_or_missing`, `validation`, `body_limit`, `no_capacity`) |
+| `request_failed` | an unexpected error (500); the exception text is never recorded |
+| `incident_created` | an incident was opened |
+| `decision_outcome` | a decision was answered: `applied`, `rejected`, `exhausted`, `stale`, `failed` or `timeout` |
+
+Every event carries a timestamp, a request id, the client key, the
+principal (or null), the method and the route.
+
+- **Nothing secret can get in.** Field names come from a closed list, values
+  are short scalars, and the route is the route *template*
+  (`/incidents/{incident_id}/decision`), or `<unrouted>`, never the URL or
+  its query. No body, header, token, key material or exception text is
+  recorded, and the JSON is ASCII, so no value can forge a line.
+- **Each rejection is recorded once.** A rejection that a specific event
+  already recorded is marked, and the global error handler skips it.
+- **The request id is made by the server**, returned as `X-Request-ID` on
+  every response, including 413 and 500, and never taken from the caller.
+- **A failing sink never fails a request.** It is logged as an ERROR and the
+  request carries on. Decisions are safe because of the claim and the
+  checkpoint, not because of this log.
+
+## Running it
+
+```
+python -m app.api.serve
+```
+
+reads `API_*` variables (`API_HOST`, `API_PORT`, `API_API_KEYS_PATH`,
+`API_FORWARDED_ALLOW_IPS`, and the rest of the settings) and refuses unknown
+ones. The equivalent is
+`uvicorn app.api.main:create_app_from_env --factory --proxy-headers --forwarded-allow-ips <proxy>`.
+
+- **One process.** Rate-limit state is in memory, so every extra worker would
+  have independent buckets and multiply each configured limit. `serve` takes
+  no workers option.
+- **Behind a proxy**, name it in `API_FORWARDED_ALLOW_IPS` (addresses or
+  networks, comma separated). Leave it empty when clients connect directly.
+  Never `*`.
+- Multi-process or multi-host deployment needs a shared limiter (Redis or the
+  gateway), which is outside this milestone.
+
 ## Event-loop guard
 
 The graph is synchronous and its investigators call `asyncio.run`, which
@@ -410,4 +526,8 @@ This was checked, not assumed.
 | `test_api_reconcile` | Checkpoint classification and restart reconciliation |
 | `test_api_durability` | Synchronous durability and the single entry point for running the graph |
 | `test_api_crash_recovery` | A killed process, a restart and a replay |
-| `test_api_support` | Shared helpers (test only, no tests of its own) |
+| `test_api_ratelimit` | Bucket arithmetic, storage bounds and cleanup, contention, client address normalisation |
+| `test_api_ratelimit_http` | The limiters through the app: the behaviour table, order of checks, storage |
+| `test_api_audit` | Request ids, event shape, single recording, no secrets, fail-open sink |
+| `test_api_serve` | Server configuration and a real uvicorn server for proxy trust |
+| `test_api_audit_support`, `test_api_support` | Shared helpers (test only, no tests of their own) |

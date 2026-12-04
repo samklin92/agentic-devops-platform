@@ -5,6 +5,7 @@ chunked body without a Content-Length is stopped too.
 """
 
 import json
+from collections.abc import Callable
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -18,9 +19,15 @@ def _error_body(code: str, message: str) -> bytes:
 
 
 class BodyLimitMiddleware:
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_bytes: int,
+        reporter: Callable[[Scope, int, str], None] | None = None,
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.reporter = reporter
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -34,10 +41,12 @@ class BodyLimitMiddleware:
                 if size < 0:
                     raise ValueError
             except ValueError:
+                self._report(scope, 400, "invalid_content_length")
                 await self._reject(send, 400, "invalid_content_length",
                                    "Content-Length is not valid.")
                 return
             if size > self.max_bytes:
+                self._report(scope, 413, "payload_too_large")
                 await self._reject(send, 413, "payload_too_large",
                                    "The request body is too large.")
                 return
@@ -52,6 +61,7 @@ class BodyLimitMiddleware:
                 received += len(message.get("body", b""))
                 if received > self.max_bytes and not rejected:
                     rejected = True
+                    self._report(scope, 413, "payload_too_large")
                     await self._reject(send, 413, "payload_too_large",
                                        "The request body is too large.")
                     raise _TooLarge
@@ -67,6 +77,10 @@ class BodyLimitMiddleware:
             await self.app(scope, limited_receive, guarded_send)
         except _TooLarge:
             return
+
+    def _report(self, scope: Scope, status: int, code: str) -> None:
+        if self.reporter is not None:
+            self.reporter(scope, status, code)
 
     @staticmethod
     async def _reject(send: Send, status: int, code: str, message: str) -> None:

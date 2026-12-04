@@ -13,7 +13,7 @@ from app.api.registry import IncidentRecord, IncidentRegistry
 
 
 def not_found() -> ApiError:
-    return ApiError(404, "not_found", "Not Found")
+    return ApiError(404, "not_found", "Not Found", reason="not_visible_or_missing")
 
 
 def is_involved(principal: Principal, record: IncidentRecord) -> bool:
@@ -39,9 +39,11 @@ def authorize_decision(
     involved principals get this far, so the reasons reveal nothing.
     """
     if "approver" not in principal.roles or principal.id not in record.approvers:
-        raise ApiError(403, "forbidden", "You may not decide this incident.")
+        raise ApiError(403, "forbidden", "You may not decide this incident.",
+                       reason="not_approver")
     if principal.id == record.created_by and not allow_self_approval:
-        raise ApiError(403, "forbidden", "The creator of an incident may not decide it.")
+        raise ApiError(403, "forbidden", "The creator of an incident may not decide it.",
+                       reason="creator_excluded")
 
 
 def validate_approvers(

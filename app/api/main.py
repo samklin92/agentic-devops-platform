@@ -7,19 +7,24 @@ share state.
 
 import asyncio
 import logging
+import os
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from starlette.types import Scope
 
 from app.api.apikeys import ApiKeyAuthenticator
+from app.api.audit import AuditSink, LoggingAuditSink, emit_event
 from app.api.auth import Authenticator, DenyAllAuthenticator
 from app.api.body_limit import BodyLimitMiddleware
 from app.api.errors import install_error_handlers
 from app.api.graph_session import initialize_checkpoint_db
 from app.api.investigators import default_investigators, validate_investigators
+from app.api.ratelimit import Limiters, build_limiters
 from app.api.reconcile import reconcile_deciding
 from app.api.registry import IncidentRegistry, SqliteIncidentRegistry
+from app.api.requestid import RequestIdMiddleware
 from app.api.routes_decisions import router as decisions_router
 from app.api.routes_incidents import router as incidents_router
 from app.api.runner import BoundedRunner
@@ -35,6 +40,8 @@ def create_app(
     registry: IncidentRegistry | None = None,
     runner: BoundedRunner | None = None,
     authenticator: Authenticator | None = None,
+    limiters: Limiters | None = None,
+    audit_sink: AuditSink | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     investigators = validate_investigators(
@@ -77,8 +84,18 @@ def create_app(
             else DenyAllAuthenticator()
         )
     app.state.authenticator = authenticator
+    app.state.limiters = limiters or build_limiters(settings)
+    app.state.audit_sink = audit_sink or LoggingAuditSink()
 
-    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
+    def report_body_rejection(scope: Scope, status: int, code: str) -> None:
+        emit_event(Request(scope), "request_rejected", status=status, code=code,
+                   reason="body_limit")
+
+    # The last middleware added is the outermost: every response, including the
+    # ones the body limit produces itself, carries a request id.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes,
+                       reporter=report_body_rejection)
+    app.add_middleware(RequestIdMiddleware)
     install_error_handlers(app)
     app.include_router(incidents_router)
     app.include_router(decisions_router)
@@ -88,3 +105,16 @@ def create_app(
         return {"status": "ok"}
 
     return app
+
+
+def create_app_from_env() -> FastAPI:
+    """Build the app from API_* environment variables.
+
+    For `uvicorn app.api.main:create_app_from_env --factory`. Run ONE worker:
+    rate-limit state is in memory, so each extra process would have its own
+    buckets and multiply every limit. `python -m app.api.serve` does this for
+    you and also refuses an unsafe proxy setting.
+    """
+    from app.api.settings import Settings as _Settings
+
+    return create_app(_Settings.from_env(os.environ))

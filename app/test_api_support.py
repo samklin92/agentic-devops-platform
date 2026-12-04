@@ -53,6 +53,11 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "checkpoint_db_path": str(tmp_path / "checkpoints.sqlite"),
         "worker_count": 2,
         "queue_limit": 4,
+        # Generous limits, so tests that fire many requests from one client are
+        # not throttled. The rate-limit tests set their own, small ones.
+        "rate_limit_auth_failures_per_minute": 10_000,
+        "rate_limit_principal_per_minute": 100_000,
+        "rate_limit_decision_per_minute": 10_000,
     }
     values.update(overrides)
     return Settings(**values)

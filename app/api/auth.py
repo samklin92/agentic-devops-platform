@@ -15,7 +15,9 @@ from typing import Literal, Protocol
 
 from fastapi import Depends, Request
 
+from app.api.audit import emit_event
 from app.api.errors import ApiError
+from app.api.ratelimit import client_key, rate_limited
 
 Role = Literal["viewer", "operator", "approver"]
 ROLES = frozenset({"viewer", "operator", "approver"})
@@ -68,7 +70,35 @@ class DenyAllAuthenticator:
 
 
 def current_principal(request: Request) -> Principal:
-    return request.app.state.authenticator.authenticate(request)
+    """Authenticate, then apply the limits that belong to who the caller is.
+
+    A failed login is charged to the client's address. Within its budget it
+    is answered 401; past the budget, 429. A *valid* login is never charged
+    to the address and never refused because of it, so one caller's failures
+    cannot lock others out of a shared address. After a successful login the
+    caller's own bucket applies.
+    """
+    state = request.app.state
+    try:
+        principal = state.authenticator.authenticate(request)
+    except ApiError as error:
+        if error.status_code != 401:
+            raise
+        retry = state.limiters.auth_failures.consume(client_key(request))
+        if retry is None:
+            error.audited = True
+            emit_event(request, "authentication_failed", status=401, code=error.code)
+            raise
+        emit_event(request, "rate_limited", bucket="auth_failures",
+                   retry_after=retry, status=429)
+        raise rate_limited(retry, audited=True) from None
+    request.state.principal_id = principal.id
+    retry = state.limiters.principal.consume(principal.id)
+    if retry is not None:
+        emit_event(request, "rate_limited", bucket="principal",
+                   retry_after=retry, status=429)
+        raise rate_limited(retry, audited=True)
+    return principal
 
 
 def require_role(role: str) -> Callable[..., Principal]:
@@ -77,7 +107,7 @@ def require_role(role: str) -> Callable[..., Principal]:
 
     def dependency(principal: Principal = Depends(current_principal)) -> Principal:
         if role not in principal.roles:
-            raise ApiError(403, "forbidden", "You may not do that.")
+            raise ApiError(403, "forbidden", "You may not do that.", reason="role_required")
         return principal
 
     return dependency

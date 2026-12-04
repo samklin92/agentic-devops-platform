@@ -135,3 +135,76 @@ def test_the_decision_timeout_can_come_from_the_environment():
 def test_a_decision_timeout_out_of_range_is_refused(value):
     with pytest.raises(ValidationError):
         Settings(decision_timeout_seconds=value)
+
+
+# ---- rate limits and the server entry settings ----
+
+
+def test_the_rate_limit_defaults():
+    s = Settings()
+    assert s.rate_limit_auth_failures_per_minute == 10
+    assert s.rate_limit_principal_per_minute == 120
+    assert s.rate_limit_decision_per_minute == 10
+    assert s.rate_limit_max_tracked_clients == 10_000
+    assert s.rate_limit_max_tracked_keys == 10_000
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("rate_limit_auth_failures_per_minute", 0),
+        ("rate_limit_auth_failures_per_minute", 10_001),
+        ("rate_limit_principal_per_minute", 0),
+        ("rate_limit_principal_per_minute", 100_001),
+        ("rate_limit_decision_per_minute", 0),
+        ("rate_limit_decision_per_minute", 10_001),
+        ("rate_limit_max_tracked_clients", 99),
+        ("rate_limit_max_tracked_keys", 99),
+        ("rate_limit_max_tracked_clients", 1_000_001),
+    ],
+)
+def test_there_is_no_way_to_switch_a_limit_off_or_make_it_unbounded(name, value):
+    with pytest.raises(ValidationError):
+        Settings(**{name: value})
+
+
+def test_rate_limits_can_come_from_the_environment():
+    s = Settings.from_env({"API_RATE_LIMIT_DECISION_PER_MINUTE": "3",
+                           "API_RATE_LIMIT_MAX_TRACKED_CLIENTS": "500"})
+    assert s.rate_limit_decision_per_minute == 3 and s.rate_limit_max_tracked_clients == 500
+
+
+def test_the_entry_defaults_listen_locally_and_trust_no_proxy():
+    s = Settings()
+    assert (s.host, s.port, s.forwarded_allow_ips) == ("127.0.0.1", 8000, ())
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::1", "localhost", "api.example.internal"])
+def test_valid_hosts(host):
+    assert Settings(host=host).host == host
+
+
+@pytest.mark.parametrize("host", ["", "bad host", "a;b", "x" * 300, "http://x", "a b.example"])
+def test_invalid_hosts_are_refused(host):
+    with pytest.raises(ValidationError):
+        Settings(host=host)
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, 99999])
+def test_invalid_ports_are_refused(port):
+    with pytest.raises(ValidationError):
+        Settings(port=port)
+
+
+def test_trusted_proxies_may_be_addresses_or_networks():
+    s = Settings.from_env({"API_FORWARDED_ALLOW_IPS": "10.0.0.1, 10.1.0.0/16 ,2001:db8::/32"})
+    assert s.forwarded_allow_ips == ("10.0.0.1", "10.1.0.0/16", "2001:db8::/32")
+    assert Settings.from_env({"API_FORWARDED_ALLOW_IPS": ""}).forwarded_allow_ips == ()
+
+
+@pytest.mark.parametrize("value", ["*", "10.0.0.1,*", " * ", "garbage", "10.0.0.1, nonsense", "10.0.0.256"])
+def test_trusting_everyone_or_a_non_address_is_refused(value):
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_FORWARDED_ALLOW_IPS": value})
+    with pytest.raises(ValidationError):
+        Settings(forwarded_allow_ips=tuple(v.strip() for v in value.split(",")))

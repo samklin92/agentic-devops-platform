@@ -5,6 +5,7 @@ setting is refused, so a misspelt security setting can never be silently
 ignored.
 """
 
+import ipaddress
 import re
 from collections.abc import Mapping
 
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ENV_PREFIX = "API_"
 _ENVIRONMENT = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 
 
 class Settings(BaseModel):
@@ -35,6 +37,22 @@ class Settings(BaseModel):
     allow_self_approval: bool = False
     # The API-key file. Unset means nobody can authenticate.
     api_keys_path: str | None = Field(default=None, min_length=1)
+    # Rate limits. Every limit is a token bucket whose size is the per-minute
+    # figure, held in memory, which is why the server runs ONE process.
+    rate_limit_auth_failures_per_minute: int = Field(default=10, ge=1, le=10_000)
+    rate_limit_principal_per_minute: int = Field(default=120, ge=1, le=100_000)
+    rate_limit_decision_per_minute: int = Field(default=10, ge=1, le=10_000)
+    # Hard caps on how many buckets each limiter remembers. Failed
+    # authentication is keyed by client address, which an attacker controls,
+    # so that limiter has a cap and a table of its own.
+    rate_limit_max_tracked_clients: int = Field(default=10_000, ge=100, le=1_000_000)
+    rate_limit_max_tracked_keys: int = Field(default=10_000, ge=100, le=1_000_000)
+    # Used by the server entry point (serve.py), not by the app.
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    # Proxies whose X-Forwarded-For uvicorn may believe. Empty means none.
+    # "*" is refused: it lets any caller choose the address the limiter sees.
+    forwarded_allow_ips: tuple[str, ...] = ()
     # Interactive docs and the OpenAPI schema are off unless asked for.
     expose_docs: bool = False
 
@@ -43,6 +61,35 @@ class Settings(BaseModel):
     def _split_environments(cls, value):
         if isinstance(value, str):
             return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("host")
+    @classmethod
+    def _check_host(cls, value: str) -> str:
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            if not _HOST.fullmatch(value):
+                raise ValueError("host is an address or a plain host name.") from None
+        return value
+
+    @field_validator("forwarded_allow_ips", mode="before")
+    @classmethod
+    def _split_forwarded(cls, value):
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("forwarded_allow_ips")
+    @classmethod
+    def _check_forwarded(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for entry in value:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                raise ValueError(
+                    "forwarded_allow_ips lists addresses or networks; '*' is refused."
+                ) from None
         return value
 
     @field_validator("environments")
