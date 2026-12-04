@@ -214,6 +214,7 @@ def test_building_the_faults_patches_nothing():
     assert real_names() == before
 
 
+@pytest.mark.slow
 def test_running_every_mutation_leaves_production_behaviour_unchanged(scenarios):
     before = real_names()
     outcomes = run_mutations(scenarios)

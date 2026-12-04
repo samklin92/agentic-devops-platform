@@ -530,4 +530,5 @@ This was checked, not assumed.
 | `test_api_ratelimit_http` | The limiters through the app: the behaviour table, order of checks, storage |
 | `test_api_audit` | Request ids, event shape, single recording, no secrets, fail-open sink |
 | `test_api_serve` | Server configuration and a real uvicorn server for proxy trust |
+| `test_pytest_markers` | The `slow` marker deselects nothing: fast plus slow is exactly the whole suite (see `docs/testing.md`) |
 | `test_api_audit_support`, `test_api_support` | Shared helpers (test only, no tests of their own) |

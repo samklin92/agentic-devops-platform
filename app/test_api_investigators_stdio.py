@@ -17,6 +17,9 @@ from app.api.runner import BoundedRunner
 from app.state.graph_state import new_platform_state
 from app.state.models import IncidentContext
 
+# Every test here starts subprocesses or servers: see docs/testing.md.
+pytestmark = pytest.mark.slow
+
 TARGETS = [
     ("production", "inventory-api"),  # CrashLoopBackOff
     ("production", "payment-api"),    # healthy

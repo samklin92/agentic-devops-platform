@@ -261,6 +261,7 @@ def test_an_invalid_file_at_startup_still_starts_the_app_denied(tmp_path, caplog
         shutdown(application)
 
 
+@pytest.mark.slow
 def test_concurrent_requests_during_reloads_never_get_a_wrong_answer(client, env):
     good = env.path.read_text()
     stop = threading.Event()

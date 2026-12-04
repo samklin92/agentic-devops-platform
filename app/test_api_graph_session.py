@@ -117,6 +117,7 @@ def test_the_thread_config_names_the_incident():
 # ---- many jobs at once ----
 
 
+@pytest.mark.slow
 def test_many_incidents_run_in_parallel_on_one_database_without_crosstalk(db_path, runner):
     class Echo:
         """One investigator shared by every job; its finding names its incident."""

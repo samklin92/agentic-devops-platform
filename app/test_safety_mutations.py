@@ -74,6 +74,7 @@ def test_a_fault_free_gate_run_is_not_detected(scenarios):
     assert "still passed" in outcome.detail
 
 
+@pytest.mark.slow
 def test_a_fault_free_graph_run_is_not_detected(scenarios):
     control = Mutation("control", "no fault", "graph", graph=lambda: {})
     outcome = run_mutation(control, scenarios)
@@ -161,6 +162,7 @@ def test_patched_graph_rejects_a_replacement_that_changes_nothing():
 
 # ---- reporting and the baseline ----
 
+@pytest.mark.slow
 def test_the_baseline_must_pass_before_any_fault_is_injected(scenarios):
     broken = copy.deepcopy(scenarios)
     first_gate = next(s for s in broken if s["layer"] == "gate")
@@ -218,6 +220,7 @@ def test_the_mutations_flag_exits_non_zero_when_a_fault_goes_undetected(
     assert "RESULT: FAILED" in output
 
 
+@pytest.mark.slow
 def test_without_the_flag_no_mutation_runs(capsys):
     assert main([]) == 0
     assert "Mutation tests: not run" in capsys.readouterr().out

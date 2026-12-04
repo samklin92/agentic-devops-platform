@@ -198,6 +198,7 @@ def test_decisions_are_limited_per_principal_and_incident(made):
     assert decide(client, first, user="carol", approved="yes", action_id=action_id).status_code == 422
 
 
+@pytest.mark.slow
 def test_an_unknown_or_invisible_incident_never_creates_a_decision_bucket(made):
     app, _, _ = made(rate_limit_decision_per_minute=3)
     client = client_at(app)
@@ -239,6 +240,7 @@ def test_a_limited_decision_never_reaches_the_graph(made):
 # ---- storage ----
 
 
+@pytest.mark.slow
 def test_a_flood_of_addresses_is_bounded_and_leaves_other_limiters_alone(made):
     app, _, _ = made(rate_limit_max_tracked_clients=100, rate_limit_principal_per_minute=3)
     alice = as_user("alice")

@@ -182,6 +182,7 @@ def test_hash_reads_the_token_from_stdin_and_prints_its_sha256():
 # ---- as a program ----
 
 
+@pytest.mark.slow
 def test_the_module_runs_as_a_program():
     result = subprocess.run(
         [sys.executable, "-m", "app.api.keys", "generate", "--principal", "ci", "--roles", "operator"],

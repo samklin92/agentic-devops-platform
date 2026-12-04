@@ -69,6 +69,7 @@ def test_building_the_fault_patches_nothing():
     assert graph_module.supervisor_hops_exhausted is before
 
 
+@pytest.mark.slow
 def test_the_check_is_restored_after_the_mutation_runs(scenarios):
     original = graph_state.supervisor_hops_exhausted
     run_mutation(mutation(), scenarios)

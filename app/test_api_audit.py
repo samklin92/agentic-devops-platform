@@ -304,6 +304,7 @@ def test_opening_an_incident_is_recorded(made):
     assert "SECRET" not in json.dumps(event)
 
 
+@pytest.mark.slow
 def test_a_decision_outcome_is_recorded_for_every_way_it_can_end(made, monkeypatch):
     app, sink, _ = made()
     client = client_at(app)
@@ -350,6 +351,7 @@ def test_a_decision_outcome_is_recorded_for_every_way_it_can_end(made, monkeypat
     assert "/srv/path" not in json.dumps(sink.events)
 
 
+@pytest.mark.slow
 def test_a_decision_that_times_out_is_recorded(tmp_path, monkeypatch):
     app, sink, _ = build(tmp_path, decision_timeout_seconds=1)
     entered, release = threading.Event(), threading.Event()

@@ -135,17 +135,20 @@ def real_options(settings):
     return {k: config[k] for k in ("proxy_headers", "forwarded_allow_ips")}
 
 
+@pytest.mark.slow
 def test_uvicorns_own_default_trusts_localhost_which_is_why_the_config_says_so(tmp_path):
     # A bare uvicorn server believes X-Forwarded-For from a caller on 127.0.0.1.
     with RunningServer(tmp_path) as server:
         assert server.statuses([f"198.51.100.{n}" for n in range(1, 4)]) == [401, 401, 401]
 
 
+@pytest.mark.slow
 def test_without_a_trusted_proxy_a_forwarded_header_cannot_buy_a_fresh_budget(tmp_path):
     with RunningServer(tmp_path, **real_options(Settings())) as server:
         assert server.statuses([f"198.51.100.{n}" for n in range(1, 6)]) == [401, 401, 429, 429, 429]
 
 
+@pytest.mark.slow
 def test_a_trusted_proxy_is_believed_about_who_the_client_is(tmp_path):
     options = real_options(Settings(forwarded_allow_ips=("127.0.0.1",)))
     with RunningServer(tmp_path, **options) as server:
@@ -153,6 +156,7 @@ def test_a_trusted_proxy_is_believed_about_who_the_client_is(tmp_path):
         assert server.statuses([f"198.51.100.{n}" for n in range(1, 6)]) == [401] * 5
 
 
+@pytest.mark.slow
 def test_even_a_trusted_proxy_does_not_let_the_caller_choose_the_address(tmp_path):
     """The caller pre-fills the header; the proxy appends the real client last."""
     options = real_options(Settings(forwarded_allow_ips=("127.0.0.1",)))
@@ -161,6 +165,7 @@ def test_even_a_trusted_proxy_does_not_let_the_caller_choose_the_address(tmp_pat
         assert server.statuses(values) == [401, 401, 429, 429, 429]
 
 
+@pytest.mark.slow
 def test_a_proxy_that_is_not_the_caller_is_not_believed(tmp_path):
     # Only 10.0.0.1 is trusted; the caller is 127.0.0.1, so its header is ignored.
     options = real_options(Settings(forwarded_allow_ips=("10.0.0.1",)))

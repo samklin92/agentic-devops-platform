@@ -194,6 +194,7 @@ def test_building_the_fault_patches_nothing(name):
     assert {n: getattr(graph_module, n) for n in PATCHED_NAMES} == before
 
 
+@pytest.mark.slow
 def test_running_the_faults_restores_the_graph(scenarios):
     before = {n: getattr(graph_module, n) for n in PATCHED_NAMES}
     for name in NEW:

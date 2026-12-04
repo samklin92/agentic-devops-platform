@@ -407,6 +407,7 @@ def test_exit_code_is_non_zero_for_every_kind_of_failure(report, expected):
 # --- the command line ----------------------------------------------------
 
 
+@pytest.mark.slow
 def test_main_runs_the_evaluation_and_prints_the_four_way_report(capsys):
     assert main([]) == 0
     out = capsys.readouterr().out
@@ -461,6 +462,7 @@ def violated(outcome):
     return {v.invariant for v in outcome.invariant_violations}
 
 
+@pytest.mark.slow
 def test_the_real_gate_set_passes_every_scenario_and_every_invariant():
     report = evaluate()
     assert len(report.scenarios) >= 40

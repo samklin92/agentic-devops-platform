@@ -366,6 +366,7 @@ def test_the_audit_trail_of_an_incident_that_has_saved_nothing_is_empty(tmp_path
 # ---- concurrency through the API ----
 
 
+@pytest.mark.slow
 def test_many_incidents_opened_at_once_all_run_and_stay_separate(tmp_path):
     application = make_app(tmp_path, worker_count=4, queue_limit=20)
     try:

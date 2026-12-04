@@ -1,0 +1,63 @@
+# Running the tests
+
+```
+# Fast development feedback
+python -m pytest -m "not slow" -q
+
+# The complete suite, before committing
+python -m pytest -q
+```
+
+A plain `pytest` runs **every** test. `slow` is a label, not a filter: the
+configuration (`pytest.ini`) deselects nothing, and `--strict-markers` makes
+a misspelt marker an error instead of a test that quietly runs unmarked.
+
+## What is marked `slow`
+
+Tests that start subprocesses or servers, run the full safety evaluation, or
+are otherwise expensive per test:
+
+- every test in `test_supervisor_stdio_integration.py`,
+  `test_api_investigators_stdio.py` and `test_api_crash_recovery.py`
+  (MCP subprocesses and killed processes),
+- the tests that start a real uvicorn server or run the key tool as a
+  program,
+- the tests that run the whole safety evaluation or all of its injected
+  faults in one go (`evaluate_safety` and `safety_mutations`),
+- a handful of heavy concurrency tests.
+
+Cheap parametrized checks stay in the fast loop even when the whole group
+is slow in total, including the per-fault detection tests and the invalid
+decision matrix. The fast loop is about a third of the suite's runtime and
+keeps nearly every test.
+
+## The guarantee
+
+`test_pytest_markers.py` checks that the configuration deselects nothing and
+that the default run, the `slow` selection and the `not slow` selection
+satisfy `slow + fast == everything`. A test cannot drop out of the suite by
+being marked.
+
+## Marking a new test
+
+Mark a test `slow` when it starts a process or a real server, runs the whole
+evaluation, or costs roughly half a second or more on its own:
+
+```python
+@pytest.mark.slow
+def test_something_heavy(): ...
+```
+
+or `pytestmark = pytest.mark.slow` for a whole module.
+
+## Refreshing the list
+
+Timings differ by machine, and subprocess and fsync costs are much larger on
+Windows. To see where the time goes:
+
+```
+python -m pytest -q --durations=30
+```
+
+Mark tests that are slow individually, not parametrized groups whose cases
+are each cheap.

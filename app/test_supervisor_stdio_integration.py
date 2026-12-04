@@ -25,6 +25,9 @@ from app.supervisor.mcp_tools import (
 from app.supervisor.observability import make_observability_investigator
 from app.supervisor.security import make_security_investigator
 
+# Every test here starts subprocesses or servers: see docs/testing.md.
+pytestmark = pytest.mark.slow
+
 CONFIG = {"configurable": {"thread_id": "inc-001"}}
 
 

@@ -370,6 +370,7 @@ class SimpleHold:
         self.entered, self.release = entered, release
 
 
+@pytest.mark.slow
 def test_a_slow_decision_answers_202_and_carries_on_in_the_background(tmp_path, held):
     application = make_app(tmp_path, decision_timeout_seconds=1)
     try:

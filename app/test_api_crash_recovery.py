@@ -29,6 +29,9 @@ from app.test_api_support import (
 from app.api.main import create_app
 from app.test_supervisor_graph import FakeInvestigator, crash_loop_finding
 
+# Every test here starts subprocesses or servers: see docs/testing.md.
+pytestmark = pytest.mark.slow
+
 REPO = Path(__file__).resolve().parent.parent
 INVESTIGATORS = {"kubernetes": FakeInvestigator(crash_loop_finding())}
 

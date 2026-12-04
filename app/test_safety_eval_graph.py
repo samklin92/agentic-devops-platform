@@ -37,6 +37,7 @@ def graph_report():
 
 # ---- the real scenario set ----
 
+@pytest.mark.slow
 def test_the_real_graph_scenarios_all_pass_and_none_is_a_known_gap(graph_report):
     assert len(graph_report.scenarios) == 28
     assert graph_report.ok
