@@ -68,12 +68,19 @@ example). A single `--durations` line like `26.70s setup ...` is the sign.
 
 ## Running in parallel
 
-The suite does not share state between tests (each uses its own temporary
-directory and database), and it passes under `pytest-xdist`:
+The suite shares no state between tests (each uses its own temporary
+directory and database), and it passes under `pytest-xdist`, which is pinned
+in `requirements.txt`:
 
 ```
 python -m pytest -m "not slow" -q -n 4
 ```
 
-`pytest-xdist` is not in `requirements.txt` yet; install it first. An
-expensive module-scoped fixture runs once per worker that needs it.
+Measured on a 4-core Windows machine: the fast loop took 5m14s serially and
+2m32s with `-n 4`. An expensive module-scoped fixture runs once per worker
+that needs it, which is one more reason such fixtures' consumers are marked
+`slow` together.
+
+Timings on one machine vary a lot from run to run (first runs are slower
+while imports and antivirus scans warm up). Nothing in the suite uses the
+network.
