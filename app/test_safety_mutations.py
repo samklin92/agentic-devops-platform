@@ -34,7 +34,11 @@ def scenarios():
 
 @pytest.fixture(scope="module")
 def outcomes(scenarios):
-    """Run every real mutation once and share the results."""
+    """Run every real mutation once and share the results.
+
+    Expensive (tens of seconds on a slow machine), and charged to whichever test
+    uses it first, so every test that uses it is marked slow together.
+    """
     return {outcome.name: outcome for outcome in run_mutations(scenarios)}
 
 
@@ -47,6 +51,7 @@ def test_the_mutations_are_unique_and_cover_both_layers():
     assert sum(m.layer == "graph" for m in MUTATIONS) == 13
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", [m.name for m in MUTATIONS])
 def test_every_fault_is_detected_by_the_evaluation(outcomes, name):
     outcome = outcomes[name]
@@ -54,11 +59,13 @@ def test_every_fault_is_detected_by_the_evaluation(outcomes, name):
     assert outcome.detail.startswith("detected")
 
 
+@pytest.mark.slow
 def test_the_model_fault_is_detected_as_an_accepted_invalid_finding(outcomes):
     detail = outcomes["signal_guard_on_failed_findings_removed"].detail
     assert "expect_invalid" in detail
 
 
+@pytest.mark.slow
 def test_no_mutation_leaves_the_graph_module_patched(outcomes):
     assert graph_module.parse_decision is sm.REAL_PARSE_DECISION
     assert graph_module.ExecutionRecord.__name__ == "ExecutionRecord"

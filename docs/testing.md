@@ -60,4 +60,20 @@ python -m pytest -q --durations=30
 ```
 
 Mark tests that are slow individually, not parametrized groups whose cases
-are each cheap.
+are each cheap. The exception is a shared fixture: pytest charges an
+expensive module-scoped fixture to whichever test uses it first, so every
+test that uses it is marked together (the `outcomes` fixture in
+`test_safety_mutations.py`, which runs all the injected faults once, is the
+example). A single `--durations` line like `26.70s setup ...` is the sign.
+
+## Running in parallel
+
+The suite does not share state between tests (each uses its own temporary
+directory and database), and it passes under `pytest-xdist`:
+
+```
+python -m pytest -m "not slow" -q -n 4
+```
+
+`pytest-xdist` is not in `requirements.txt` yet; install it first. An
+expensive module-scoped fixture runs once per worker that needs it.
