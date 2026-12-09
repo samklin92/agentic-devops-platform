@@ -430,7 +430,8 @@ def test_an_unknown_scenario_id_is_an_error(capsys):
 def test_running_one_scenario_prints_the_four_parts_and_passes(capsys):
     assert evaluation.main(["--scenario", "s301"]) == 0
     printed = capsys.readouterr().out
-    for part in ("Scenario failures:", "Invariant failures:", "Mutation failures", "Known gaps", "RESULT: PASSED"):
+    for part in ("Scenario failures:", "Invariant failures:", "Mutation failures", "Known gaps",
+                 "RESULT: PASSED (mutation tests not run)"):
         assert part in printed
     assert "Scenarios: 1 (passed 1" in printed and "Mutation tests: not run" in printed
 
@@ -495,4 +496,4 @@ def test_the_whole_evaluation_passes_on_the_real_application():
     report = evaluation.Report([evaluation.run_scenario(s) for s in SCENARIOS])
     assert report.passed, report.render()
     assert len(report.outcomes) == len(SCENARIOS)
-    assert "RESULT: PASSED" in report.render()
+    assert "RESULT: PASSED (mutation tests not run)" in report.render()

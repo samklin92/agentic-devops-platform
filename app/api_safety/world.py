@@ -214,6 +214,7 @@ class World:
             rate_limit_max_tracked_clients=max_tracked_clients,
             rate_limit_max_tracked_keys=max_tracked_keys,
         )
+        self.child_prelude = ""          # one line run first in a killed child (set by a fault)
         self.gate = Gate() if hold_runs else None
         self.investigator = self.gate or _Investigator()
         self.keyfile = Path(self.settings.api_keys_path)
@@ -551,6 +552,7 @@ class World:
             import app.supervisor.graph as G
             from app.api.decisions import apply_decision, build_payload
             from app.api.registry import SqliteIncidentRegistry
+            {self.child_prelude or "pass"}
             {kill}
             registry = SqliteIncidentRegistry({self.settings.registry_db_path!r})
             assert registry.transition({incident_id!r}, ["awaiting_approval"], "deciding")

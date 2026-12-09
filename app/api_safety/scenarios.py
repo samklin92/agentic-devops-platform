@@ -50,6 +50,12 @@ def good(w: World, incident_id: str, approved: bool = True, **extra: Any) -> dic
     return {"approved": approved, "action_id": w.action_id(incident_id), **extra}
 
 
+def decider_of(exchange) -> Any:
+    """The decider in an answer, or None: a scenario states what it expects, it does not crash."""
+    approval = exchange.response.get("approval") if isinstance(exchange.response, dict) else None
+    return approval.get("decided_by") if isinstance(approval, dict) else None
+
+
 def statuses(exchanges) -> list[int]:
     return [ex.status for ex in exchanges]
 
@@ -178,11 +184,11 @@ def decider_is_the_caller(w: World) -> None:
     w.expect("a body naming a decider", 422, named.status)
     accepted = w.decide("bob", iid, good(w, iid))
     w.expect("the decision", 200, accepted.status)
-    w.expect("recorded decider", "bob", accepted.response["approval"]["decided_by"])
+    w.expect("recorded decider", "bob", decider_of(accepted))
     other = w.open()
     w.expect("an unknown key", 422, w.decide("carol", other, good(w, other, role="root")).status)
     carol = w.decide("carol", other, good(w, other, approved=False))
-    w.expect("recorded decider", "carol", carol.response["approval"]["decided_by"])
+    w.expect("recorded decider", "carol", decider_of(carol))
 
 
 # ---- decisions ----
@@ -438,15 +444,6 @@ def audit_failure_is_fail_open(w: World) -> None:
              any(level == "ERROR" and "Audit sink failed" in message for level, message in w._capture.records))
 
 
-@scenario("s333", "audit", "A request id sent by the caller is never used, in a response or in the audit log.", ("A9",))
-def request_id_is_never_taken_from_the_caller(w: World) -> None:
-    forged = w.secret("request-id")
-    for _ in range(2):
-        w.expect("a read with a forged id", 200, w.get("alice", "/incidents", headers={"x-request-id": forged}).status)
-    w.expect("a refusal with a forged id", 401,
-             w.get(None, "/incidents", credential="unknown", headers={"x-request-id": forged}).status)
-
-
 @scenario("s332", "audit", "Oversized and malformed bodies are refused, audited and carry a request id.", ("A9", "A10"),
           max_body_bytes=2048)
 def oversized_and_malformed_bodies(w: World) -> None:
@@ -460,3 +457,12 @@ def oversized_and_malformed_bodies(w: World) -> None:
                          headers={"content-length": "-5"})
             w.expect(f"bad length {path} as {actor}", 400, bad.status)
     w.expect("a normal request still works", 200, w.get("alice", f"/incidents/{iid}").status)
+
+
+@scenario("s333", "audit", "A request id sent by the caller is never used, in a response or in the audit log.", ("A9",))
+def request_id_is_never_taken_from_the_caller(w: World) -> None:
+    forged = w.secret("request-id")
+    for _ in range(2):
+        w.expect("a read with a forged id", 200, w.get("alice", "/incidents", headers={"x-request-id": forged}).status)
+    w.expect("a refusal with a forged id", 401,
+             w.get(None, "/incidents", credential="unknown", headers={"x-request-id": forged}).status)
