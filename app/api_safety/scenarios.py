@@ -1,7 +1,7 @@
 """The scenarios. Each drives the real application through the harness.
 
-A scenario does something and may state a few expectations of its own, but the
-twelve invariants run on every scenario regardless. `invariants` lists the ones
+A scenario does something and may state a few expectations of its own, but every
+invariant runs on every scenario regardless. `invariants` lists the ones
 a scenario is chiefly there to exercise; the coverage tests check that every
 invariant is the focus of at least one.
 """

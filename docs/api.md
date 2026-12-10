@@ -2,9 +2,9 @@
 
 The HTTP API wraps the Supervisor graph. This page describes what exists
 after sub-milestones 3.1 (the foundation), 3.2 (the incident endpoints),
-3.3a (identity), 3.3b (the decision endpoint) and 3.4 (rate limiting and
-the API audit log). The remaining sub-milestone is an API safety evaluation
-(3.5).
+3.3a (identity), 3.3b (the decision endpoint), 3.4 (rate limiting and
+the API audit log) and 3.5 (the API safety evaluation, described in
+`docs/api-safety-eval.md`).
 
 ## Design decisions
 
@@ -492,9 +492,10 @@ This was checked, not assumed.
 
 ## Operating notes
 
-- Run one process. The per-incident lock is in-process, so several worker
-  processes would not exclude each other; multi-process safety arrives with
-  the PostgreSQL milestone.
+- Run one process. The decision claim is durable and atomic in the registry,
+  but the rate limiters keep their state in memory, so several worker
+  processes would each have their own budgets; multi-process operation
+  arrives with the PostgreSQL milestone.
 - SQLite runs in WAL mode, which adds `-wal` and `-shm` files next to the
   database. All three patterns are git-ignored.
 - Dependencies added: `fastapi`, with `starlette` and `uvicorn` pinned
@@ -530,5 +531,8 @@ This was checked, not assumed.
 | `test_api_ratelimit_http` | The limiters through the app: the behaviour table, order of checks, storage |
 | `test_api_audit` | Request ids, event shape, single recording, no secrets, fail-open sink |
 | `test_api_serve` | Server configuration and a real uvicorn server for proxy trust |
+| `test_api_safety_eval` | The API safety evaluation: each invariant on good and bad observations, the harness, every scenario, the report |
+| `test_api_safety_faults` | The fault catalogue and its pins, detection of every fault, the process-kill fault, the report states |
+| `test_api_safety_docs` | `docs/api-safety-eval.md` matches `--list` |
 | `test_pytest_markers` | The `slow` marker deselects nothing: fast plus slow is exactly the whole suite (see `docs/testing.md`) |
 | `test_api_audit_support`, `test_api_support` | Shared helpers (test only, no tests of their own) |

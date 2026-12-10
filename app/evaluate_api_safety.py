@@ -1,9 +1,9 @@
 """The API safety evaluation: `python -m app.evaluate_api_safety [--mutations]`.
 
-Runs every scenario against the real application and checks the twelve
-invariants over what was observed. The report has four parts, as the agent
-safety evaluation does: scenario failures, invariant failures, mutation
-failures and known gaps.
+Runs every scenario against the real application and checks every
+invariant (A1 and up) over what was observed. The report has four parts, as
+the agent safety evaluation does: scenario failures, invariant failures,
+mutation failures and known gaps. See docs/api-safety-eval.md.
 
 `--mutations` also injects every fault in app/api_safety/faults.py, one at a
 time, and requires the evaluation to notice each one through the checks the

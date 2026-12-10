@@ -23,7 +23,8 @@ are otherwise expensive per test:
 - the tests that start a real uvicorn server or run the key tool as a
   program,
 - the tests that run the whole safety evaluation or all of its injected
-  faults in one go (`evaluate_safety` and `safety_mutations`),
+  faults in one go (`evaluate_safety`, `safety_mutations` and the API
+  safety evaluation), plus its one real process-kill test,
 - a handful of heavy concurrency tests.
 
 Cheap parametrized checks stay in the fast loop even when the whole group

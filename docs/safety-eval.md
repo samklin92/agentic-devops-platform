@@ -369,14 +369,12 @@ so they cannot detect faults 21 to 25.
   adapter, such as the check on failed or blocked responses, is covered by
   G12 and the unit tests, not by an injected fault.
 - Decisions are evaluated one after another. Two clients resuming the same
-  thread at once are not evaluated, so the Phase 2 API needs a per-thread
-  lock or a checkpoint-version check. Nor does the evaluation cover who may
-  decide: authorization per incident and rate limiting belong to the API,
-  because an attempt limit alone lets someone who may submit decisions use
-  up the attempts.
+  thread at once, who may decide, and rate limiting belong to the API and
+  are evaluated by the separate API safety evaluation
+  (`docs/api-safety-eval.md`), because an attempt limit alone lets someone
+  who may submit decisions use up the attempts.
 - A `null` decision cannot be recorded by the graph (see `s108`). The API
-  must reject a `null` or empty body itself, as part of its transport
-  checks.
+  rejects a `null` or empty body itself, as part of its transport checks.
 - Usage recording is checked against scripted model calls only. No real
   model is called, no price is assumed, and there is no token or cost
   ceiling to evaluate.

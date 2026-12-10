@@ -53,7 +53,7 @@ def test_the_catalogue_is_well_formed():
     assert evaluation.fault_problems(FAULTS, SCENARIOS) == []
 
 
-def test_there_are_about_twenty_five_faults_and_every_invariant_has_one():
+def test_every_invariant_has_a_fault_and_fault_names_are_unique():
     assert len(FAULTS) >= 25
     assert {f.invariant for f in FAULTS} == set(INVARIANTS)
     assert len({f.name for f in FAULTS}) == len(FAULTS)
