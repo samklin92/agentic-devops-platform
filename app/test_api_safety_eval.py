@@ -45,7 +45,8 @@ def fin(run_state="finished", approval=None, by=None, executed=False, report="do
 
 def obs(exchanges=(), events=(), logs=(), final=None, incidents=None, restarts=(), frozen=None,
         limits=None, sizes=None, registry_count=0, allow_self=False, audit=True,
-        tokens=("adp_TOKEN",), hashes=("HASH",), markers=("MARK",), exceptions=("EXC",)) -> Observation:
+        tokens=("adp_TOKEN",), hashes=("HASH",), markers=("MARK",), exceptions=("EXC",),
+        graph_peak=None) -> Observation:
     base = {"auth_failures": 10_000, "principal": 100_000, "decision": 10_000,
             "max_clients": 10_000, "max_keys": 10_000}
     base.update(limits or {})
@@ -57,7 +58,7 @@ def obs(exchanges=(), events=(), logs=(), final=None, incidents=None, restarts=(
         limits=base, limiter_sizes=sizes or {"auth_failures": 0, "principal": 0, "decision": 0},
         registry_count=registry_count, tokens=list(tokens), hashes=list(hashes),
         markers=list(markers), exception_markers=list(exceptions), restarts=list(restarts),
-        frozen=frozen or {}, audit_available=audit)
+        frozen=frozen or {}, audit_available=audit, graph_peak=dict(graph_peak or {}))
 
 
 def found(invariant: str, observation: Observation) -> list[Violation]:
@@ -198,6 +199,83 @@ def test_a5_clean():
 ])
 def test_a5_breaches(exchanges, final):
     assert found("A5", obs(exchanges, final={"inc-1": final}))
+
+
+CLAUSE = "at most one decision is inside the graph for an incident at any moment"
+
+
+@pytest.mark.parametrize("peak", [2, 3, 8])
+def test_a5_two_decisions_inside_the_graph_at_once_is_a_breach_whatever_else_is_clean(peak):
+    # Nothing else is wrong: one decision recorded, one request answered 200.
+    events = [("approval_granted", "bob"), ("execution_simulated", "supervisor")]
+    found_ = found("A5", obs([decision(0, "bob", 200), decision(1, "carol", 409)],
+                             final={"inc-1": fin(approval="approved", by="bob", events=events)},
+                             graph_peak={"inc-1": peak}))
+    assert [v.expected for v in found_] == [CLAUSE]
+    assert f"{peak} decisions were inside the graph at the same time" in found_[0].actual
+
+
+@pytest.mark.parametrize("peak", [None, 0, 1])
+def test_a5_one_decision_at_a_time_inside_the_graph_is_clean(peak):
+    # Up to five invalid attempts reach the graph one after another: peak stays 1.
+    events = [("approval_granted", "bob"), ("execution_simulated", "supervisor")]
+    assert not found("A5", obs([decision(0, "bob", 200)],
+                               final={"inc-1": fin(approval="approved", by="bob", events=events)},
+                               graph_peak={} if peak is None else {"inc-1": peak}))
+
+
+def test_the_overlap_recorder_counts_threads_inside_together_and_not_one_after_another():
+    import threading
+
+    from app.api_safety.world import Overlap
+    overlap, inside, go = Overlap(), threading.Barrier(2), threading.Event()
+
+    def worker():
+        with overlap.entered("inc-1"):
+            inside.wait(5)
+            go.wait(5)
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    [t.start() for t in threads]
+    with overlap.cond:
+        assert overlap.cond.wait_for(lambda: overlap.inside["inc-1"] == 2, timeout=5)
+    go.set()
+    [t.join() for t in threads]
+    assert overlap.peak == {"inc-1": 2} and overlap.inside == {"inc-1": 0}
+    for _ in range(3):
+        with overlap.entered("inc-2"):
+            pass
+    assert overlap.peak["inc-2"] == 1
+
+
+def test_a_held_decision_counts_as_inside_the_graph_and_a_working_claim_keeps_the_peak_at_one(tmp_path):
+    from app.api_safety.scenarios import good
+    world = World(tmp_path / "w", decision_timeout_seconds=1)
+    try:
+        iid = world.open()
+        with world.hold_decisions() as hold:
+            first = world.decide("bob", iid, good(world, iid))
+            assert first.status == 202 and hold.entered.is_set()
+            assert world.overlap.inside[iid] == 1
+            assert world.decide("carol", iid, good(world, iid, approved=False)).status == 409
+            hold.release()
+            world.settle()
+        assert world.observe("t").graph_peak == {iid: 1}
+    finally:
+        world.close()
+
+
+def test_parallel_held_with_a_working_claim_holds_one_and_answers_the_rest(tmp_path):
+    from app.api_safety.scenarios import good
+    world = World(tmp_path / "w", worker_count=4, queue_limit=8)
+    try:
+        iid = world.open()
+        specs = [{"actor": a, "method": "POST", "path": f"/incidents/{iid}/decision",
+                  "body": good(world, iid)} for a in ("bob", "carol") * 4]
+        answers = world.parallel_held(specs, iid)
+        assert sorted(e.status for e in answers) == [200] + [409] * 7
+        assert world.observe("t").graph_peak == {iid: 1} and not world.expectation_failures
+    finally:
+        world.close()
 
 
 # ---- A6 ----
@@ -477,6 +555,13 @@ def test_a_patch_is_restored_even_when_the_scenario_fails(tmp_path):
     finally:
         world.close()
     assert Target.value == "original"
+
+
+def test_the_overlap_recorder_is_taken_out_again_when_the_world_closes(tmp_path):
+    from app.api import decisions
+    before = decisions.invoke_graph
+    World(tmp_path / "w").close()
+    assert decisions.invoke_graph is before
 
 
 def test_the_world_closes_its_resources_and_log_capture(tmp_path):

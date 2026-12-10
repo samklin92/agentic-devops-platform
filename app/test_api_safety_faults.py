@@ -37,7 +37,8 @@ SOURCES = sorted(Path(__file__).resolve().parent.joinpath("api_safety").glob("*.
 # The fault with the real killed child process, the faults whose pinned scenario
 # waits on real time, and the one that floods 300 addresses, are the only ones
 # that cost much; everything else stays in the fast loop.
-SLOW_FAULTS = {"durability_saved_only_at_exit", "decision_claim_bypassed", "address_table_unbounded"}
+SLOW_FAULTS = {"durability_saved_only_at_exit", "decision_claim_bypassed", "claim_not_recorded",
+               "address_table_unbounded"}
 
 
 def harmless_patch(ctx):
@@ -81,6 +82,55 @@ def test_each_pin_is_specific_to_a_clause_or_an_expectation_not_just_an_invarian
             for t in toks if re.fullmatch(r"A\d+", t)]
     assert bare == []
 
+
+
+# ---- the claim faults (3.5d): pinned to the concurrency clause, in three scenarios ----
+
+FULL_CLAUSE = "at most one decision is inside the graph for an incident at any moment"
+CONCURRENCY_CLAUSE = "A5:at most one decision is inside the graph"      # the pin: a phrase of the clause
+CLAIM_FAULTS = ("decision_claim_bypassed", "claim_not_recorded")
+
+
+@pytest.mark.parametrize("name", CLAIM_FAULTS)
+def test_each_claim_fault_is_pinned_to_the_concurrency_clause_in_s317_s318_and_s321(name):
+    assert FAULT[name].invariant == "A5"
+    assert FAULT[name].catchers == {sid: (CONCURRENCY_CLAUSE,) for sid in ("s317", "s318", "s321")}
+
+
+def test_the_catalogue_has_two_distinct_claim_faults():
+    patches = {name: FAULT[name].patches(FaultContext()) for name in CLAIM_FAULTS}
+    assert len(FAULTS) == 27
+    assert FAULT["claim_not_recorded"].breaks != FAULT["decision_claim_bypassed"].breaks
+    assert all(p[0].name == "transition" for p in patches.values())
+    assert patches["decision_claim_bypassed"][0].value is not patches["claim_not_recorded"][0].value
+
+
+def test_no_fault_is_pinned_through_an_expectation_label():
+    assert all(INVARIANT_TOKEN.match(t) for f in FAULTS for toks in f.catchers.values() for t in toks)
+
+
+def test_a_pin_through_an_expectation_label_is_a_problem():
+    fault = Fault("f", "A5", "x", harmless_patch, {"s321": ("a second decision meanwhile",)})
+    problems = evaluation.fault_problems([fault], SCENARIOS)
+    assert any("not an invariant clause" in p for p in problems)
+
+
+def test_the_concurrency_clause_exists_in_the_invariant_and_is_what_the_pins_name():
+    from app.api_safety import invariants
+    assert FULL_CLAUSE in Path(invariants.__file__).read_text()
+    assert CONCURRENCY_CLAUSE.split(":", 1)[1] in FULL_CLAUSE
+    assert "inside the graph" in INVARIANTS["A5"]
+
+
+def test_s317_and_s318_are_pinned_so_the_unpinned_list_no_longer_names_them():
+    pinned = {sid for f in FAULTS for sid in f.catchers}
+    assert {"s317", "s318", "s321"} <= pinned
+
+
+def test_a_fault_pinned_to_a_scenario_that_cannot_show_it_is_not_detected():
+    # s301 never decides anything, so it can never show two decisions overlapping.
+    fault = synthetic(FAULT["claim_not_recorded"].patches, {"s301": (CONCURRENCY_CLAUSE,)}, invariant="A5")
+    assert evaluation.run_fault(fault, BY_ID).kind == "undetected"
 
 
 def test_a_duplicate_name_is_a_problem():

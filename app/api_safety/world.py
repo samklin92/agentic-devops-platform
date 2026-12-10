@@ -22,6 +22,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from app.api import decisions
 from app.api.apikeys import ApiKeyAuthenticator, generate_token, hash_token
 from app.api.graph_session import graph_session, read_checkpoint
 from app.api.main import create_app
@@ -90,6 +91,34 @@ class Hold:
 
     def release(self) -> None:
         self._release.set()
+
+
+class Overlap:
+    """How many decisions are inside the graph at once, per incident.
+
+    Counted by the harness around ``decisions.invoke_graph``, so the number
+    does not depend on what the registry or the checkpoint say. ``cond`` lets
+    the harness wait for a state without sleeping.
+    """
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.inside: dict[str, int] = {}
+        self.peak: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def entered(self, incident_id: str):
+        with self.cond:
+            now = self.inside.get(incident_id, 0) + 1
+            self.inside[incident_id] = now
+            self.peak[incident_id] = max(self.peak.get(incident_id, 0), now)
+            self.cond.notify_all()
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.inside[incident_id] -= 1
+                self.cond.notify_all()
 
 
 class ListSink:
@@ -239,6 +268,12 @@ class World:
         self._groups = 0
         self._patches: list[tuple[Any, str, Any]] = []
         self._clients: dict[str, TestClient] = {}
+        # Every decision that reaches the graph is counted, whatever else is patched
+        # later. It is put back by close() with the scenario's own patches.
+        self.overlap = Overlap()
+        self._plain_invoke = decisions.invoke_graph
+        decisions.invoke_graph = self._recording(self._plain_invoke)
+        self._patches.append((decisions, "invoke_graph", self._plain_invoke))
         self._capture = _LogCapture()
         self._logger = logging.getLogger("app.api")
         self._old_level = self._logger.level
@@ -362,6 +397,14 @@ class World:
 
     # ---- faults, restored whatever happens ----
 
+    def _recording(self, inner):
+        overlap = self.overlap
+
+        def invoke(graph, graph_input, incident_id):
+            with overlap.entered(incident_id):
+                return inner(graph, graph_input, incident_id)
+        return invoke
+
     @contextlib.contextmanager
     def patched(self, obj: Any, name: str, value: Any):
         original = getattr(obj, name)
@@ -377,11 +420,13 @@ class World:
 
     @contextlib.contextmanager
     def hold_decisions(self):
-        """Hold every decision inside the graph until released."""
-        from app.api import decisions
+        """Hold every decision inside the graph until released.
 
+        A held decision counts as inside the graph, so a second one that gets
+        past the claim is seen while the first is still held.
+        """
         entered, release = threading.Event(), threading.Event()
-        real = decisions.invoke_graph
+        real = self._plain_invoke
 
         def slow(graph, graph_input, incident_id):
             entered.set()
@@ -389,11 +434,51 @@ class World:
             return real(graph, graph_input, incident_id)
 
         hold = Hold(entered, release)
-        with self.patched(decisions, "invoke_graph", slow):
+        with self.patched(decisions, "invoke_graph", self._recording(slow)):
             try:
                 yield hold
             finally:
                 release.set()
+
+    def parallel_held(self, specs: list[dict[str, Any]], incident_id: str,
+                      *, wait_seconds: float = 30) -> list[Exchange]:
+        """Send decisions at the same moment and hold them inside the graph.
+
+        Waits, without sleeping, until every request is either answered or
+        inside the graph, or until two are inside at once (overlap shown), then
+        releases them. With the claim working that is one held request and the
+        rest answered 409; with it broken, two or more are inside the graph
+        together. Either way the same state is always reached.
+        """
+        with self._lock:
+            self._groups += 1
+            group = self._groups
+        cond = self.overlap.cond
+        answered = [0]
+        start = threading.Barrier(len(specs))
+        results: list[Exchange | None] = [None] * len(specs)
+
+        def go(index: int, spec: dict[str, Any]) -> None:
+            spec = dict(spec)
+            start.wait()
+            results[index] = self.send(group=group, **spec)
+            with cond:
+                answered[0] += 1
+                cond.notify_all()
+
+        with self.hold_decisions() as hold:
+            threads = [threading.Thread(target=go, args=(i, s)) for i, s in enumerate(specs)]
+            [t.start() for t in threads]
+            with cond:
+                settled = cond.wait_for(
+                    lambda: self.overlap.inside.get(incident_id, 0) >= 2
+                    or self.overlap.inside.get(incident_id, 0) + answered[0] == len(specs),
+                    timeout=wait_seconds)
+            if not settled:
+                self.expect("the held requests settled", True, False)
+            hold.release()
+            [t.join() for t in threads]
+        return results  # type: ignore[return-value]
 
     def secret(self, label: str, *, exception: bool = False) -> str:
         value = f"SECRET-{label}-{uuid.uuid4().hex[:8]}"
@@ -634,4 +719,5 @@ class World:
             markers=list(self.markers), exception_markers=list(self.exception_markers),
             restarts=list(self.restarts), frozen=dict(self.frozen),
             audit_available=self.audit_available,
+            graph_peak=dict(self.overlap.peak),
         )

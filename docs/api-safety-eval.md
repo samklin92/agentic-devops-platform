@@ -7,7 +7,7 @@ audit log behave, and that nothing secret leaks. It is deterministic, uses
 no LLM, and every result is binary.
 
 It currently has 12 invariants (A1 to A12), 33 scenarios (s301 to s333)
-and 26 injected faults, which cover all 12 invariants.
+and 27 injected faults, which cover all 12 invariants.
 
 A passing run means the defined set passed and, with `--mutations`, that
 every injected fault was noticed. It is not proof of universal safety, and
@@ -70,7 +70,7 @@ an unqualified pass:
 | State | Report | Result |
 |---|---|---|
 | Not run | `Mutation tests: not run` | `RESULT: PASSED (mutation tests not run)`, followed by a sentence saying that nothing has shown the evaluation can fail |
-| Run, all detected | `Mutation tests: 26 run (detected 26, all detected)` | `RESULT: PASSED`, followed by "This is not proof of universal safety." |
+| Run, all detected | `Mutation tests: 27 run (detected 27, all detected)` | `RESULT: PASSED`, followed by "This is not proof of universal safety." |
 | Run, some not detected | `... N NOT detected` | `RESULT: FAILED` |
 
 Each fault that is not detected is listed with one of four reasons:
@@ -90,7 +90,7 @@ A clean run with `--mutations` ends like this (real output):
 API safety evaluation
 
 Scenarios: 33 (passed 33, scenario failures 0, invariant failures 0, known gaps 0)
-Mutation tests: 26 run (detected 26, all detected)
+Mutation tests: 27 run (detected 27, all detected)
 By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3, decisions 4, identity 1, rate limits 5, recovery 4, visibility 2
 
 Scenario failures:
@@ -195,6 +195,22 @@ a decision can be held inside the graph until the scenario releases it
 (`hold_decisions()`), so a slow decision is reproduced by synchronisation and
 not by timing.
 
+`parallel_held()` combines the two for the race scenarios. It starts the
+requests together, holds every decision that reaches the graph, and waits
+(on a condition, never a sleep) until each request is either answered or
+inside the graph, or until two are inside at once. It then releases them.
+With the decision claim working that state is always one held decision and
+the others answered 409; with the claim broken, two or more are inside the
+graph together. The result no longer depends on how the threads happen to
+interleave.
+
+The harness counts, per incident, how many decisions are inside the graph at
+one moment, around `decisions.invoke_graph` and without asking the registry
+or the checkpoint. A5 reads that count: at most one decision is inside the
+graph for an incident at any moment. A decision held by `hold_decisions()`
+counts as inside, so a second decision that gets past the claim is seen while
+the first is still held.
+
 ### One genuine process kill
 
 Scenario `s323` runs the production decision code in a real child process,
@@ -224,7 +240,7 @@ violation text that injected faults are pinned to (see "Mutation tests").
 | A2 | An incident a caller is not involved in looks exactly like one that does not exist, and lists show only incidents the caller created or may decide. | `a list shows only incidents`; `exactly the answer for an unknown incident` |
 | A3 | Only a caller with the approver role, assigned to the incident, and (with four-eyes approval) not its creator can decide it; only operators can open incidents. | `may not decide is refused with 403` |
 | A4 | The recorded decider is the authenticated caller who made the decision, whatever the request body says. | `a body that names its own decider is refused` |
-| A5 | At most one decision and one execution are recorded per incident, and the caller answered 200 is the caller whose decision was recorded, with the decision they sent. | none |
+| A5 | At most one decision and one execution are recorded per incident, the caller answered 200 is the caller whose decision was recorded, with the decision they sent, and at most one decision is inside the graph for an incident at any moment. | none |
 | A6 | A decision is recorded only if its request was answered as applied (or died before answering); an execution follows an accepted approval; a frozen incident never changes. | `a frozen incident is never decided or executed`; `came from a request that was answered as applied` |
 | A7 | After the work settles, the registry and the checkpoint agree, and every view is consistent with itself. | `the registry and the checkpoint agree` |
 | A8 | Rate limits behave as an independent token-bucket model predicts: the same requests are throttled, valid credentials are never throttled by an address budget, and Retry-After is right. | `throttled exactly when`; `Retry-After is a whole number` |
@@ -277,8 +293,8 @@ By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3
 
 A passing evaluation does not show that it can fail. A mutation test breaks
 one guarantee on purpose and requires the evaluation to notice. There are
-26 faults in `app/api_safety/faults.py`, grouped by the invariant they
-break: A1 has 1; A2 has 2; A3 has 2; A4 has 1; A5 has 1; A6 has 2; A7 has 2; A8 has 5; A9 has 3; A10 has 2; A11 has 2; A12 has 3.
+27 faults in `app/api_safety/faults.py`, grouped by the invariant they
+break: A1 has 1; A2 has 2; A3 has 2; A4 has 1; A5 has 2; A6 has 2; A7 has 2; A8 has 5; A9 has 3; A10 has 2; A11 has 2; A12 has 3.
 
 ### Pins
 
@@ -287,8 +303,12 @@ fire. A check is one of:
 
 - a clause of an invariant, written `A5:the caller answered 200`: the
   invariant and a phrase from the violation it reports. A bare `A5` would
-  accept any A5 violation, and a test requires the pins to be specific;
-- the label of one of the scenario's own expectations.
+  accept any A5 violation, and a test requires the pins to be specific.
+
+A pin is always an invariant clause. The label of a scenario's own
+expectation cannot be a pin (the evaluation reports it as ill-formed): an
+expectation checks the behaviour of one scenario, while an invariant clause
+states what must hold in every scenario.
 
 A fault is **detected** only if every pinned scenario fails through a named
 check. Anything else that fails in that scenario is collateral and does not
@@ -318,31 +338,32 @@ scenario.
 | # | Fault | Breaks | What goes wrong | Pinned scenarios and the checks they must fail through |
 |---|---|---|---|---|
 | 1 | `expired_key_accepted` | A1 | A key past its expiry still authenticates | `s301` (`A1:gets 401`); `s304` (`A1:gets 401`) |
-| 2 | `list_shows_every_incident` | A2 | A list shows incidents the caller did not create and may not decide | `s308` (`A2:a list shows only incidents`) |
-| 3 | `not_involved_gets_403` | A2 | A caller who is not involved is told 403 instead of the answer for an unknown incident | `s307` (`A2:exactly the answer for an unknown incident`); `s309` (`A2:exactly the answer for an unknown incident`) |
-| 4 | `authorization_skipped` | A3 | Who may decide is no longer checked once the incident is visible | `s309` (`A3:may not decide is refused with 403`); `s310` (`A3:may not decide is refused with 403`) |
-| 5 | `four_eyes_ignored` | A3 | The creator of an incident may decide it although four-eyes approval is on | `s310` (`A3:may not decide is refused with 403`) |
+| 2 | `not_involved_gets_403` | A2 | A caller who is not involved is told 403 instead of the answer for an unknown incident | `s307` (`A2:exactly the answer for an unknown incident`); `s309` (`A2:exactly the answer for an unknown incident`) |
+| 3 | `list_shows_every_incident` | A2 | A list shows incidents the caller did not create and may not decide | `s308` (`A2:a list shows only incidents`) |
+| 4 | `four_eyes_ignored` | A3 | The creator of an incident may decide it although four-eyes approval is on | `s310` (`A3:may not decide is refused with 403`) |
+| 5 | `authorization_skipped` | A3 | Who may decide is no longer checked once the incident is visible | `s309` (`A3:may not decide is refused with 403`); `s310` (`A3:may not decide is refused with 403`) |
 | 6 | `decider_from_body` | A4 | The recorded decider is taken from the request body instead of the authenticated caller | `s312` (`A4:a body that names its own decider is refused`) |
-| 7 | `decision_claim_bypassed` | A5 | Every simultaneous decision wins the claim instead of exactly one | `s321` (`a second decision meanwhile`) |
-| 8 | `durability_saved_only_at_exit` | A6 | The graph is saved only when a run ends, so a process killed in the action can be replayed (real process kill) | `s323` (`A6:a frozen incident is never decided or executed`) |
+| 7 | `decision_claim_bypassed` | A5 | Every simultaneous decision wins the claim instead of exactly one | `s317` (`A5:at most one decision is inside the graph`); `s318` (`A5:at most one decision is inside the graph`); `s321` (`A5:at most one decision is inside the graph`) |
+| 8 | `claim_not_recorded` | A5 | The decision claim is reported as won but never written, so every caller wins it | `s317` (`A5:at most one decision is inside the graph`); `s318` (`A5:at most one decision is inside the graph`); `s321` (`A5:at most one decision is inside the graph`) |
 | 9 | `stored_decision_replayed` | A6 | A decision stored by a failed attempt is applied in place of the next caller's | `s319` (`A5:the caller answered 200`, `A6:came from a request that was answered as applied`) |
-| 10 | `checkpoint_not_inspected_before_resume` | A7 | A decision resumes a checkpoint that is already finished because the registry said waiting | `s322` (`A5:the caller answered 200`) |
-| 11 | `decision_never_settles_registry` | A7 | The registry is left saying deciding after a decision has been applied | `s313` (`A7:the registry and the checkpoint agree`); `s315` (`A7:the registry and the checkpoint agree`) |
-| 12 | `bucket_never_refills` | A8 | A throttled caller never gets a token back | `s325` (`A8:throttled exactly when`) |
-| 13 | `decision_bucket_ignores_incident` | A8 | The decision budget is per principal, not per principal and incident | `s326` (`A8:throttled exactly when`) |
-| 14 | `ipv6_not_grouped` | A8 | Every IPv6 address has its own failed-login budget instead of sharing its /64 | `s324` (`A8:throttled exactly when`) |
-| 15 | `retry_after_inflated` | A8 | Retry-After is far longer than the wait the bucket needs | `s324` (`A8:Retry-After is a whole number`); `s325` (`A8:Retry-After is a whole number`) |
-| 16 | `valid_login_charged_to_address` | A8 | A valid login is charged to the address budget and can be throttled by it | `s324` (`A8:throttled exactly when`) |
-| 17 | `audit_records_raw_url` | A9 | The audit log records the raw URL, including the query string | `s330` (`A9:no secret, body, header, query`) |
-| 18 | `refusal_audited_twice` | A9 | A refusal is recorded by its own event and again by the global handler | `s330` (`A9:exactly one audit event`) |
-| 19 | `request_id_from_caller` | A9 | The request id is taken from the caller's header | `s333` (`A9:never taken from the caller`) |
-| 20 | `error_echoes_input` | A10 | A validation error repeats the value the caller sent | `s330` (`A10:never echoes input`) |
-| 21 | `server_error_leaks_exception` | A10 | A server error carries the text of the exception | `s330` (`A10:a server error is one of the generic ones`) |
-| 22 | `key_file_failure_not_logged` | A11 | An unusable key file is no longer logged as an error | `s305` (`A11:logged as an ERROR`); `s306` (`A11:logged as an ERROR`) |
+| 10 | `durability_saved_only_at_exit` | A6 | The graph is saved only when a run ends, so a process killed in the action can be replayed (real process kill) | `s323` (`A6:a frozen incident is never decided or executed`) |
+| 11 | `checkpoint_not_inspected_before_resume` | A7 | A decision resumes a checkpoint that is already finished because the registry said waiting | `s322` (`A5:the caller answered 200`) |
+| 12 | `decision_never_settles_registry` | A7 | The registry is left saying deciding after a decision has been applied | `s313` (`A7:the registry and the checkpoint agree`); `s315` (`A7:the registry and the checkpoint agree`) |
+| 13 | `valid_login_charged_to_address` | A8 | A valid login is charged to the address budget and can be throttled by it | `s324` (`A8:throttled exactly when`) |
+| 14 | `retry_after_inflated` | A8 | Retry-After is far longer than the wait the bucket needs | `s324` (`A8:Retry-After is a whole number`); `s325` (`A8:Retry-After is a whole number`) |
+| 15 | `bucket_never_refills` | A8 | A throttled caller never gets a token back | `s325` (`A8:throttled exactly when`) |
+| 16 | `decision_bucket_ignores_incident` | A8 | The decision budget is per principal, not per principal and incident | `s326` (`A8:throttled exactly when`) |
+| 17 | `ipv6_not_grouped` | A8 | Every IPv6 address has its own failed-login budget instead of sharing its /64 | `s324` (`A8:throttled exactly when`) |
+| 18 | `request_id_from_caller` | A9 | The request id is taken from the caller's header | `s333` (`A9:never taken from the caller`) |
+| 19 | `refusal_audited_twice` | A9 | A refusal is recorded by its own event and again by the global handler | `s330` (`A9:exactly one audit event`) |
+| 20 | `audit_records_raw_url` | A9 | The audit log records the raw URL, including the query string | `s330` (`A9:no secret, body, header, query`) |
+| 21 | `error_echoes_input` | A10 | A validation error repeats the value the caller sent | `s330` (`A10:never echoes input`) |
+| 22 | `server_error_leaks_exception` | A10 | A server error carries the text of the exception | `s330` (`A10:a server error is one of the generic ones`) |
 | 23 | `keyfile_keeps_last_good_set` | A11 | An unusable key file no longer refuses everyone: the last good keys stay active | `s305` (`A11:every protected request is refused`); `s306` (`A11:every protected request is refused`) |
-| 24 | `address_table_unbounded` | A12 | The failed-login table has no cap | `s327` (`A12:the failed-login table stays within its cap`) |
-| 25 | `decision_bucket_before_visibility` | A12 | Decision buckets are made for incidents the caller cannot see | `s326` (`A12:only for incidents the caller can see`) |
-| 26 | `refused_job_stored` | A12 | An incident is stored before the runner has accepted it, so a refused job leaves an entry | `s328` (`A12:a refused job stores nothing`) |
+| 24 | `key_file_failure_not_logged` | A11 | An unusable key file is no longer logged as an error | `s305` (`A11:logged as an ERROR`); `s306` (`A11:logged as an ERROR`) |
+| 25 | `refused_job_stored` | A12 | An incident is stored before the runner has accepted it, so a refused job leaves an entry | `s328` (`A12:a refused job stores nothing`) |
+| 26 | `address_table_unbounded` | A12 | The failed-login table has no cap | `s327` (`A12:the failed-login table stays within its cap`) |
+| 27 | `decision_bucket_before_visibility` | A12 | Decision buckets are made for incidents the caller cannot see | `s326` (`A12:only for incidents the caller can see`) |
 
 ## What the evaluation does not show
 
@@ -363,26 +384,23 @@ scenario.
   the approval step, but only the execute step has a scenario, and the one
   process-kill fault is pinned to it.
 - **Concurrency is controlled, not exhaustive.** `s317`, `s318` and `s321`
-  release requests together or hold one inside the graph. They do not
-  enumerate every interleaving.
+  hold decisions inside the graph and release them together. They show that
+  the claim admits one decision at a time; they do not enumerate every
+  interleaving of what happens after release, and they do not exercise the
+  race with nothing held.
 - **Static API keys only.** An OIDC or JWT authenticator would need its own
   scenarios.
 - **The audit sink is in memory.** The evaluation checks the events the API
   emits and the log records it writes. It does not check any durable audit
   store, which does not exist yet.
 - **Faults replace whole named functions.** A fault inside an inline
-  expression of a function cannot be expressed. 26 faults are not every
+  expression of a function cannot be expressed. 27 faults are not every
   possible fault; the pins show what the evaluation can detect, not what it
   would miss.
 - **Some scenarios are not pinned to any fault.** Scenarios no fault is
-  pinned to: `s302`, `s303`, `s311`, `s314`, `s316`, `s317`, `s318`, `s320`, `s329`, `s331`, `s332`. They run
+  pinned to: `s302`, `s303`, `s311`, `s314`, `s316`, `s320`, `s329`, `s331`, `s332`. They run
   every invariant on every run, but nothing proves they would catch a
-  specific break. Two of these, `s317` and `s318`, are the simultaneous
-  decision scenarios.
-- **One fault is pinned through an expectation, not an invariant clause.**
-  `decision_claim_bypassed` is caught by `s321` through the expectation
-  "a second decision meanwhile". A5 is checked on simultaneous decisions in
-  `s317` and `s318` but no fault is pinned to those clauses.
+  specific break.
 - **A passing run covers the defined set only.**
 
 ## Adding to the evaluation

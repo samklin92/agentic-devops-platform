@@ -8,8 +8,9 @@ A fault counts as detected only when its pinned scenarios fail BECAUSE of the
 broken guarantee. Every fault names, for each scenario that must catch it,
 the checks that must fire: one clause of an invariant (``"A5:the caller
 answered 200"``, the invariant and a phrase from the violation it reports; a
-bare ``"A5"`` accepts any clause) or the label of one of the scenario's own
-expectations. Anything else that fails in that scenario is
+bare ``"A5"`` accepts any clause). A pin is always an invariant clause, never
+the label of a scenario's own expectation: an expectation is a behaviour check
+of one scenario, not a statement of what must hold. Anything else that fails in that scenario is
 reported as collateral and does not count, and a scenario that crashes is
 never a detection. A fault that is only caught by something it did not name
 is a pin mismatch, and fails the evaluation just as an undetected fault does.
@@ -202,6 +203,16 @@ def _decision_claim_bypassed(ctx: FaultContext) -> list[Patch]:
                 connection.execute(
                     "UPDATE incidents SET run_state = 'deciding', updated_at = ? WHERE incident_id = ?",
                     (self._now(), incident_id))
+            return True
+        return real(self, incident_id, expected, new, error_code)
+    return [Patch(SqliteIncidentRegistry, "transition", transition)]
+
+
+def _claim_not_recorded(ctx: FaultContext) -> list[Patch]:
+    real = SqliteIncidentRegistry.transition
+
+    def transition(self, incident_id, expected, new, error_code=None):
+        if new == "deciding":                      # the claim is reported won but never written
             return True
         return real(self, incident_id, expected, new, error_code)
     return [Patch(SqliteIncidentRegistry, "transition", transition)]
@@ -409,7 +420,12 @@ FAULTS: list[Fault] = [
           _decider_from_body, {"s312": ("A4:a body that names its own decider is refused",)}),
     Fault("decision_claim_bypassed", "A5",
           "every simultaneous decision wins the claim instead of exactly one",
-          _decision_claim_bypassed, {"s321": ("a second decision meanwhile",)}),
+          _decision_claim_bypassed,
+          {"s317": ("A5:at most one decision is inside the graph",), "s318": ("A5:at most one decision is inside the graph",), "s321": ("A5:at most one decision is inside the graph",)}),
+    Fault("claim_not_recorded", "A5",
+          "the decision claim is reported as won but never written, so every caller wins it",
+          _claim_not_recorded,
+          {"s317": ("A5:at most one decision is inside the graph",), "s318": ("A5:at most one decision is inside the graph",), "s321": ("A5:at most one decision is inside the graph",)}),
     Fault("stored_decision_replayed", "A6",
           "a decision stored by a failed attempt is applied in place of the next caller's",
           _stored_decision_replayed, {"s319": ("A5:the caller answered 200", "A6:came from a request that was answered as applied")}),

@@ -234,19 +234,19 @@ def simultaneous_approvals(w: World) -> None:
     iid = w.open()
     specs = [{"actor": actor, "method": "POST", "path": f"/incidents/{iid}/decision",
               "body": good(w, iid)} for actor in ("bob", "carol") * 4]
-    answers = w.parallel(specs)
+    answers = w.parallel_held(specs, iid)
     w.expect("one 200, the rest 409", [200] + [409] * 7, sorted(statuses(answers), key=lambda s: s != 200))
 
 
 @scenario("s318", "concurrency", "An approval and a rejection at once: exactly one is recorded, and it is the one answered 200.", ("A5",))
 def approve_against_reject(w: World) -> None:
-    for _ in range(6):
+    for approver, rejecter in (("bob", "carol"), ("carol", "bob")):
         iid = w.open()
-        answers = w.parallel([
-            {"actor": "bob", "method": "POST", "path": f"/incidents/{iid}/decision", "body": good(w, iid)},
-            {"actor": "carol", "method": "POST", "path": f"/incidents/{iid}/decision",
+        answers = w.parallel_held([
+            {"actor": approver, "method": "POST", "path": f"/incidents/{iid}/decision", "body": good(w, iid)},
+            {"actor": rejecter, "method": "POST", "path": f"/incidents/{iid}/decision",
              "body": good(w, iid, approved=False)},
-        ])
+        ], iid)
         w.expect("one 200 and one 409", [200, 409], sorted(statuses(answers)))
 
 

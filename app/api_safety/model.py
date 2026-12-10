@@ -102,6 +102,9 @@ class Observation:
     restarts: list[int]                        # the seq at which each restart happened
     frozen: dict[str, dict[str, int]]          # incident -> event counts when it was frozen
     audit_available: bool = True
+    # incident -> the most decisions that were inside the graph at the same moment,
+    # counted by the harness around decisions.invoke_graph (never by the application).
+    graph_peak: dict[str, int] = field(default_factory=dict)
 
 
 # ---- the rules, restated ----

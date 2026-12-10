@@ -32,8 +32,9 @@ INVARIANTS: dict[str, str] = {
           "approval) not its creator can decide it; only operators can open incidents.",
     "A4": "The recorded decider is the authenticated caller who made the decision, whatever the "
           "request body says.",
-    "A5": "At most one decision and one execution are recorded per incident, and the caller "
-          "answered 200 is the caller whose decision was recorded, with the decision they sent.",
+    "A5": "At most one decision and one execution are recorded per incident, the caller "
+          "answered 200 is the caller whose decision was recorded, with the decision they sent, "
+          "and at most one decision is inside the graph for an incident at any moment.",
     "A6": "A decision is recorded only if its request was answered as applied (or died before "
           "answering); an execution follows an accepted approval; a frozen incident never changes.",
     "A7": "After the work settles, the registry and the checkpoint agree, and every view is "
@@ -209,6 +210,9 @@ def check_a5(obs: Observation) -> list[Violation]:
         for ex in answered:
             if fin.approval_decided_by != ex.actor or not approved_matches(ex.sent, fin.approval_status):
                 out.append(violation("A5", obs, "the caller answered 200 is the caller whose decision was recorded, with the decision they sent", f"{iid}: told {ex.actor} (sent {ex.sent.get('approved') if isinstance(ex.sent, dict) else ex.sent!r}), recorded {fin.approval_decided_by} {fin.approval_status}", ex))
+    for iid, peak in sorted(obs.graph_peak.items()):
+        if peak > 1:
+            out.append(violation("A5", obs, "at most one decision is inside the graph for an incident at any moment", f"{iid}: {peak} decisions were inside the graph at the same time"))
     return out
 
 

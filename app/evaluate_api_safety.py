@@ -153,6 +153,9 @@ def fault_problems(faults: list[Fault], scenarios: list[Scenario]) -> list[str]:
                 match = INVARIANT_TOKEN.match(token)
                 if match and match.group(1) not in INVARIANTS:
                     problems.append(f"{fault.name}: {sid} names unknown invariant {token}")
+                if not match:
+                    problems.append(f"{fault.name}: {sid} is pinned through {token!r}, which is not "
+                                    "an invariant clause; a pin must name an invariant (A5:...)")
             if sid in PROCESS_KILL_SCENARIOS and not fault.process_kill:
                 problems.append(f"{fault.name}: pinned to {sid}, which kills a real process; "
                                 "only the one process-kill fault may be")
