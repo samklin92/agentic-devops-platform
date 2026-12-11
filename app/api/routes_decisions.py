@@ -6,7 +6,9 @@ worker. A JSON body that cannot be parsed at all is refused (422) by the
 framework before any of these.
 """
 
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Any
 
@@ -78,7 +80,39 @@ def _audited(error: ApiError) -> ApiError:
     return error
 
 
-def _answer(request: Request, record: IncidentRecord, result: DecisionResult):
+OUTCOME_KINDS = frozenset(
+    {"applied", "rejected", "exhausted", "stale", "failed", "timeout"}
+)
+
+
+@dataclass(frozen=True)
+class DecisionOutcome:
+    """What a decision request came to, before it becomes a response.
+
+    `applied` carries the finished incident view; `rejected`, `exhausted`,
+    `stale` and `failed` carry the graph's result; `timeout` carries the
+    still-running future, so a caller can finish the answer later.
+    """
+
+    kind: str
+    result: DecisionResult | None = None
+    view: Any = None
+    future: Future | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in OUTCOME_KINDS:
+            raise ValueError("Unknown decision outcome.")
+        if self.kind == "timeout":
+            fits = self.future is not None and self.result is None and self.view is None
+        elif self.kind == "applied":
+            fits = self.result is not None and self.view is not None and self.future is None
+        else:
+            fits = self.result is not None and self.view is None and self.future is None
+        if not fits:
+            raise ValueError("The outcome does not fit its kind.")
+
+
+def _emit_outcome(request: Request, result: DecisionResult) -> None:
     asked_again = result.kind in ("rejected", "exhausted")
     emit_event(
         request, "decision_outcome", decision=result.kind, run_state=result.run_state,
@@ -86,37 +120,45 @@ def _answer(request: Request, record: IncidentRecord, result: DecisionResult):
         attempt=result.attempt if asked_again else None,
         attempts_remaining=result.attempts_remaining if asked_again else None,
     )
+
+
+def _applied_view(request: Request, record: IncidentRecord):
+    state = request.app.state
+    values, pending = read_state(
+        state.settings.checkpoint_db_path, state.investigators, record.incident_id)
+    current = state.registry.get(record.incident_id) or record
+    return build_incident_view(current, values, pending)
+
+
+def _settled(request: Request, record: IncidentRecord, result: DecisionResult) -> DecisionOutcome:
+    # The event comes first, before any response is built.
+    _emit_outcome(request, result)
     if result.kind == "applied":
-        state = request.app.state
-        values, pending = read_state(
-            state.settings.checkpoint_db_path, state.investigators, record.incident_id)
-        current = state.registry.get(record.incident_id) or record
-        return build_incident_view(current, values, pending)
-    if result.kind in ("rejected", "exhausted"):
-        detail: dict[str, Any] = {
-            "code": result.code,
-            "attempt": result.attempt,
-            "attempts_remaining": result.attempts_remaining,
-            "run_state": result.run_state,
-        }
-        if result.outcome:
-            detail["outcome"] = result.outcome
-        raise _audited(ApiError(
-            422, "decision_rejected", "The decision was not valid.", details=[detail]))
-    if result.kind == "stale":
-        raise _audited(ApiError(
-            409, "not_awaiting_approval", "The incident is not waiting for a decision."))
-    raise _audited(ApiError(
-        500, "decision_failed", "The decision could not be completed. Check the incident."))
+        return DecisionOutcome("applied", result=result, view=_applied_view(request, record))
+    kind = result.kind if result.kind in ("rejected", "exhausted", "stale") else "failed"
+    return DecisionOutcome(kind, result=result)
 
 
-@router.post("/incidents/{incident_id}/decision", response_model=IncidentView)
-def decide(
-    body: dict[str, Any],
+def submit_decision(
     request: Request,
-    principal: Principal = Depends(current_principal),
-    record: IncidentRecord = Depends(deciding_record),
-):
+    record: IncidentRecord,
+    principal: Principal,
+    body: dict[str, Any],
+    *,
+    wait_seconds: float | None = None,
+    via: str = "api",
+) -> DecisionOutcome:
+    """Claim the incident, apply the decision on a worker and wait for it.
+
+    The caller has already authenticated, checked visibility and called
+    `charge_and_authorize`. This takes the one decision claim, so it must be
+    called once per decision. The key check (422), capacity (RunnerSaturated)
+    and claim (409) errors propagate exactly as they always did, and so does
+    any failure raised by the worker.
+
+    `wait_seconds` replaces the configured decision timeout. `via` names the
+    channel; it is accepted now and recorded in the audit event from 4c.
+    """
     _check_keys(body)
     payload = build_payload(body, principal.id)
     state = request.app.state
@@ -138,13 +180,51 @@ def decide(
             registry.transition(incident_id, ("deciding",), "awaiting_approval")
             raise
 
+    timeout = state.settings.decision_timeout_seconds if wait_seconds is None else wait_seconds
     try:
-        result = future.result(timeout=state.settings.decision_timeout_seconds)
+        result = future.result(timeout=timeout)
     except FutureTimeout:
         emit_event(request, "decision_outcome", decision="timeout", run_state="deciding")
+        return DecisionOutcome("timeout", future=future)
+    return _settled(request, record, result)
+
+
+def _respond(record: IncidentRecord, outcome: DecisionOutcome):
+    """The route's response for an outcome."""
+    if outcome.kind == "applied":
+        return outcome.view
+    if outcome.kind == "timeout":
+        incident_id = record.incident_id
         return JSONResponse(
             status_code=202,
             content=CreatedIncident(incident_id=incident_id, run_state="deciding").model_dump(),
             headers={"Location": f"/incidents/{incident_id}"},
         )
-    return _answer(request, record, result)
+    result = outcome.result
+    if outcome.kind in ("rejected", "exhausted"):
+        detail: dict[str, Any] = {
+            "code": result.code,
+            "attempt": result.attempt,
+            "attempts_remaining": result.attempts_remaining,
+            "run_state": result.run_state,
+        }
+        if result.outcome:
+            detail["outcome"] = result.outcome
+        raise _audited(ApiError(
+            422, "decision_rejected", "The decision was not valid.", details=[detail]))
+    if outcome.kind == "stale":
+        raise _audited(ApiError(
+            409, "not_awaiting_approval", "The incident is not waiting for a decision."))
+    raise _audited(ApiError(
+        500, "decision_failed", "The decision could not be completed. Check the incident."))
+
+
+@router.post("/incidents/{incident_id}/decision", response_model=IncidentView)
+def decide(
+    body: dict[str, Any],
+    request: Request,
+    principal: Principal = Depends(current_principal),
+    record: IncidentRecord = Depends(deciding_record),
+):
+    outcome = submit_decision(request, record, principal, body)
+    return _respond(record, outcome)
