@@ -169,3 +169,21 @@ def test_a_failing_authenticator_is_a_500_never_a_pass(tmp_path):
 
 def test_the_test_authenticator_lists_only_approvers():
     assert HeaderAuthenticator().known_approvers() == frozenset({"bob", "carol", "erin"})
+
+
+def test_deny_all_has_no_principal_for_anyone():
+    deny = DenyAllAuthenticator()
+    for value in ("alice", "", None):
+        assert deny.principal_for(value) is None
+
+
+def test_the_real_authenticators_implement_principal_for_like_the_protocol():
+    import inspect
+
+    from app.api.apikeys import ApiKeyAuthenticator
+    from app.api.auth import Authenticator
+
+    wanted = list(inspect.signature(Authenticator.principal_for).parameters)
+    assert wanted == ["self", "principal_id"]
+    for cls in (DenyAllAuthenticator, ApiKeyAuthenticator):
+        assert list(inspect.signature(cls.principal_for).parameters) == wanted

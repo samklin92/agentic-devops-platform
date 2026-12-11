@@ -595,3 +595,134 @@ def test_authentication_during_reloads_is_always_all_or_nothing(env):
     stop.set()
     w.join()
     assert problems == []
+
+
+# ---- principal_for (E1: a valid file, a declared principal, an active key) ----
+
+
+def test_principal_for_returns_a_declared_principal_with_an_active_key(env):
+    env.write()
+    auth = env.authenticator()
+    assert auth.principal_for("alice") == Principal("alice", {"operator"})
+    assert auth.principal_for("bob") == Principal("bob", {"approver"})
+
+
+@pytest.mark.parametrize(
+    "value", ["nobody", "", " alice", "alice ", "ALICE", "alice\n", "alic"]
+)
+def test_principal_for_matches_the_declared_id_exactly(env, value):
+    env.write()
+    assert env.authenticator().principal_for(value) is None
+
+
+class _SneakyId(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "value", [None, 1, b"alice", ("alice",), ["alice"], object(), _SneakyId("alice")]
+)
+def test_principal_for_accepts_only_a_plain_string(env, value):
+    env.write()
+    assert env.authenticator().principal_for(value) is None
+
+
+def test_principal_for_needs_an_active_key_not_just_a_declaration(env):
+    env.write(
+        principals={
+            name: {"roles": ["approver"]}
+            for name in ("bob", "carol", "dave", "erin", "frank")
+        },
+        keys=[
+            env.key("b1", "bob"),
+            env.key("c1", "carol", disabled=True),
+            env.key("d1", "dave", expires_at="2026-01-01T00:00:00Z"),
+            env.key("e1", "erin", disabled=True),
+            env.key("e2", "erin"),
+        ],
+    )
+    auth = env.authenticator()
+    assert auth.principal_for("bob") is not None
+    assert auth.principal_for("carol") is None  # its only key is disabled
+    assert auth.principal_for("dave") is None  # its only key has expired
+    assert auth.principal_for("erin") is not None  # one disabled, one active
+    assert auth.principal_for("frank") is None  # declared, no key at all
+
+
+def test_principal_for_follows_the_clock_to_the_second(env):
+    env.write(
+        principals={"bob": {"roles": ["approver"]}},
+        keys=[env.key("b1", "bob", expires_at="2026-12-02T12:00:00Z")],
+    )
+    auth = env.authenticator(interval=10_000)
+    env.clock.advance(hours=23, minutes=59, seconds=59)
+    assert auth.principal_for("bob") == Principal("bob", {"approver"})
+    env.clock.advance(seconds=1)
+    assert auth.principal_for("bob") is None
+
+
+def test_principal_for_stops_when_the_keys_are_disabled_without_a_restart(env):
+    env.write()
+    auth = env.authenticator()
+    assert auth.principal_for("bob") is not None
+    env.write(keys=[env.key("alice-1", "alice"), env.key("bob-1", "bob", disabled=True)])
+    assert auth.principal_for("bob") is None
+    assert auth.principal_for("alice") is not None
+
+
+def test_principal_for_reports_the_roles_the_file_has_now(env):
+    env.write()
+    auth = env.authenticator()
+    env.write(principals={"bob": {"roles": ["viewer"]}}, keys=[env.key("bob-1", "bob")])
+    assert auth.principal_for("bob") == Principal("bob", {"viewer"})
+    assert auth.principal_for("alice") is None
+
+
+@pytest.mark.parametrize(
+    "raw", ["oops", "{}", '{"principals": {}, "keys": "x"}', b"\xff\xfe"]
+)
+def test_principal_for_denies_everyone_when_the_file_is_invalid(env, raw):
+    env.write()
+    auth = env.authenticator()
+    assert auth.principal_for("bob") is not None
+    env.write(raw=raw)
+    assert auth.principal_for("alice") is None
+    assert auth.principal_for("bob") is None
+
+
+def test_principal_for_denies_everyone_when_the_file_is_missing_and_recovers(env):
+    env.write()
+    auth = env.authenticator()
+    env.path.unlink()
+    assert auth.principal_for("bob") is None
+    env.write()
+    assert auth.principal_for("bob") == Principal("bob", {"approver"})
+
+
+def test_principal_for_recovers_when_the_file_is_corrected_without_a_restart(env):
+    env.write()
+    auth = env.authenticator()
+    env.write(raw="oops")
+    assert auth.principal_for("alice") is None
+    env.write()
+    assert auth.principal_for("alice") == Principal("alice", {"operator"})
+
+
+def test_principal_for_with_an_invalid_file_at_startup_denies_and_never_raises(env):
+    env.write(raw="oops")
+    assert env.authenticator().principal_for("alice") is None
+
+
+def test_principal_for_and_authenticate_share_one_error_per_cause(env, caplog):
+    env.write()
+    auth = env.authenticator()
+    with caplog.at_level(logging.ERROR, logger="app.api"):
+        env.write(raw="oops")
+        for _ in range(3):
+            auth.principal_for("alice")
+            auth.known_approvers()
+        with pytest.raises(ApiError):
+            auth.authenticate(bearer(env.token("alice-1")))
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert env.token("alice-1") not in caplog.text

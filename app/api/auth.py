@@ -49,6 +49,16 @@ class Authenticator(Protocol):
         """Ids of the principals who hold the approver role."""
         ...
 
+    def principal_for(self, principal_id: str) -> Principal | None:
+        """The principal with this id, if it may act right now, else None.
+
+        For identities that arrive without a credential (a verified Slack
+        user linked to a principal). A principal counts only if the key
+        file is valid, the principal exists and it has at least one active
+        key. Never raises and never says why.
+        """
+        ...
+
 
 def unauthorized() -> ApiError:
     return ApiError(
@@ -67,6 +77,9 @@ class DenyAllAuthenticator:
 
     def known_approvers(self) -> frozenset[str]:
         return frozenset()
+
+    def principal_for(self, principal_id: str) -> Principal | None:
+        return None
 
 
 def current_principal(request: Request) -> Principal:

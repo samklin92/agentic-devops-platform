@@ -29,6 +29,13 @@ Failing closed:
 - Callers see one 401 whatever the reason. The reason, as a short code and
   a position, goes to the log. Nothing from the file and no token is ever
   logged.
+
+Identities without a token (E1): `principal_for(id)` answers only for a
+principal that has at least one active key. Disabling or expiring every
+key of a principal therefore also ends anything granted through that
+principal, such as Slack approval. The same file backs both, so a typo
+that makes this file invalid denies those identities as well, not only
+API calls.
 """
 
 import hashlib
@@ -100,6 +107,19 @@ class KeySet:
             name for name, roles in self.principals
             if "approver" in roles and name in active
         )
+
+    def active_roles(self, principal: str, now: datetime) -> frozenset[str] | None:
+        """Roles of a declared principal that holds at least one active key.
+
+        None for an unknown principal, or one whose keys are all disabled or
+        expired. (`roles_of` cannot say: it returns an empty set for both.)
+        """
+        if not any(k.principal == principal and k.active(now) for k in self.keys):
+            return None
+        for name, roles in self.principals:
+            if name == principal:
+                return roles
+        return None
 
 
 def generate_token() -> str:
@@ -299,3 +319,13 @@ class ApiKeyAuthenticator:
         self._refresh()
         keyset = self._keyset
         return frozenset() if keyset is None else keyset.approvers(self._clock())
+
+    def principal_for(self, principal_id: str) -> Principal | None:
+        self._refresh()
+        keyset = self._keyset
+        if keyset is None or type(principal_id) is not str:
+            return None
+        roles = keyset.active_roles(principal_id, self._clock())
+        if roles is None:
+            return None
+        return Principal(principal_id, roles)
