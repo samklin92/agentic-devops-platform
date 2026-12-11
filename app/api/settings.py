@@ -9,7 +9,10 @@ import ipaddress
 import re
 from collections.abc import Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+from app.api.slack.ids import TEAM_ID_PATTERN
+from app.api.slack.signing import MAX_SKEW_SECONDS
 
 ENV_PREFIX = "API_"
 _ENVIRONMENT = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -17,7 +20,9 @@ _HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 
 
 class Settings(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # Validation errors name the field and the reason but never echo the
+    # supplied value, so a rejected secret cannot reach a log.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     registry_db_path: str = Field(default="data/registry.sqlite", min_length=1)
     checkpoint_db_path: str = Field(default="data/checkpoints.sqlite", min_length=1)
@@ -55,6 +60,17 @@ class Settings(BaseModel):
     forwarded_allow_ips: tuple[str, ...] = ()
     # Interactive docs and the OpenAPI schema are off unless asked for.
     expose_docs: bool = False
+    # Slack approvals (M4). Nothing reads these until the Slack route exists;
+    # they are validated now so a bad value fails at startup.
+    # The signing secret. Never shown in repr, logs or error messages.
+    slack_signing_secret: SecretStr | None = None
+    # Workspaces whose interactions are accepted, as exact team ids.
+    slack_team_ids: tuple[str, ...] = ()
+    # The Slack identity-link file. Unset means nobody is linked.
+    slack_links_path: str | None = Field(default=None, min_length=1)
+    # How old a signed request may be. Slack's own limit is 300 seconds, and a
+    # larger value is refused, never clamped.
+    slack_max_timestamp_skew_seconds: int = Field(default=300, ge=1, le=MAX_SKEW_SECONDS)
 
     @field_validator("environments", mode="before")
     @classmethod
@@ -102,6 +118,45 @@ class Settings(BaseModel):
                 raise ValueError("An environment is a short lowercase name.")
         if len(set(value)) != len(value):
             raise ValueError("Environments must be unique.")
+        return value
+
+    @field_validator("slack_signing_secret")
+    @classmethod
+    def _check_slack_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        # The supplied text is never echoed: the model sets
+        # hide_input_in_errors, and a test pins it.
+        if value is None:
+            return value
+        secret = value.get_secret_value()
+        if (
+            not 1 <= len(secret) <= 256
+            or not secret.isascii()
+            or not secret.isprintable()
+            or secret != secret.strip()
+        ):
+            raise ValueError(
+                "slack_signing_secret is 1 to 256 printable ASCII characters "
+                "without surrounding spaces."
+            )
+        return value
+
+    @field_validator("slack_team_ids", mode="before")
+    @classmethod
+    def _split_slack_teams(cls, value):
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("slack_team_ids")
+    @classmethod
+    def _check_slack_teams(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(value) > 50:
+            raise ValueError("At most 50 Slack workspaces.")
+        for team in value:
+            if not TEAM_ID_PATTERN.fullmatch(team):
+                raise ValueError("A Slack team id looks like T012ABCDE.")
+        if len(set(value)) != len(value):
+            raise ValueError("Slack team ids must be unique.")
         return value
 
     @property

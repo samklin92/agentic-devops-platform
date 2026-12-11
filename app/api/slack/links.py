@@ -58,14 +58,13 @@ from app.api.apikeys import (
     parse_expiry,
     strict_object,
 )
+from app.api.slack.ids import TEAM_ID_PATTERN, USER_ID_PATTERN
 
 logger = logging.getLogger("app.api")
 
 MAX_LINKS = 1000
 
 _LINK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
-_TEAM_ID = re.compile(r"[TE][A-Z0-9]{2,63}")
-_USER_ID = re.compile(r"[UW][A-Z0-9]{2,63}")
 
 LinkStatus = Literal["linked", "unlinked", "link_inactive", "links_unavailable"]
 _STATUSES = frozenset({"linked", "unlinked", "link_inactive", "links_unavailable"})
@@ -145,9 +144,9 @@ def parse_link_file(raw: bytes) -> LinkSet:
         user_id, principal = item["user_id"], item["principal"]
         if not isinstance(link_id, str) or not _LINK_ID.fullmatch(link_id):
             raise KeyFileError("invalid_link", where)
-        if not isinstance(team_id, str) or not _TEAM_ID.fullmatch(team_id):
+        if not isinstance(team_id, str) or not TEAM_ID_PATTERN.fullmatch(team_id):
             raise KeyFileError("invalid_slack_id", where)
-        if not isinstance(user_id, str) or not _USER_ID.fullmatch(user_id):
+        if not isinstance(user_id, str) or not USER_ID_PATTERN.fullmatch(user_id):
             raise KeyFileError("invalid_slack_id", where)
         if not isinstance(principal, str) or not PRINCIPAL_PATTERN.fullmatch(principal):
             raise KeyFileError("invalid_principal", where)

@@ -1,7 +1,12 @@
+import json
+
 import pytest
 from pydantic import ValidationError
 
+from app.api.apikeys import KeyFileError
 from app.api.settings import Settings
+from app.api.slack.links import parse_link_file
+from app.api.slack.signing import MAX_SKEW_SECONDS
 
 
 def test_defaults_are_the_safe_ones():
@@ -208,3 +213,178 @@ def test_trusting_everyone_or_a_non_address_is_refused(value):
         Settings.from_env({"API_FORWARDED_ALLOW_IPS": value})
     with pytest.raises(ValidationError):
         Settings(forwarded_allow_ips=tuple(v.strip() for v in value.split(",")))
+
+
+# ---- Slack approvals (M4 step 4a) ----
+
+SLACK_SECRET = "S3CRET-VALUE-XYZ"
+VALID_TEAMS = ["T012ABCDE", "E012ABCDE", "T0OTHER99", "T" + "A" * 63]
+INVALID_TEAMS = [
+    "t012abcde", "X012ABCDE", "U012ABCDE", "T", "T0", "T012 ABCDE", "T012-ABCDE",
+    "T" + "A" * 64, "T012ABCDE\n", "",
+]
+
+
+def test_the_slack_settings_default_to_nothing_enabled():
+    settings = Settings()
+    assert settings.slack_signing_secret is None
+    assert settings.slack_team_ids == ()
+    assert settings.slack_links_path is None
+    assert settings.slack_max_timestamp_skew_seconds == 300
+
+
+def test_from_env_reads_the_slack_settings():
+    settings = Settings.from_env({
+        "API_SLACK_SIGNING_SECRET": SLACK_SECRET,
+        "API_SLACK_TEAM_IDS": "T012ABCDE, E0ORG0001,",
+        "API_SLACK_LINKS_PATH": "secrets/slack_links.json",
+        "API_SLACK_MAX_TIMESTAMP_SKEW_SECONDS": "120",
+    })
+    assert settings.slack_signing_secret.get_secret_value() == SLACK_SECRET
+    assert settings.slack_team_ids == ("T012ABCDE", "E0ORG0001")
+    assert settings.slack_links_path == "secrets/slack_links.json"
+    assert settings.slack_max_timestamp_skew_seconds == 120
+
+
+def test_the_signing_secret_never_appears_in_any_rendering():
+    settings = Settings(slack_signing_secret=SLACK_SECRET)
+    renderings = [
+        repr(settings),
+        str(settings),
+        f"{settings}",
+        repr(settings.model_dump()),
+        settings.model_dump_json(),
+        repr(settings.slack_signing_secret),
+        str(settings.slack_signing_secret),
+    ]
+    for text in renderings:
+        assert SLACK_SECRET not in text
+    assert "**********" in repr(settings)
+
+
+def test_two_settings_with_different_secrets_are_different():
+    assert Settings(slack_signing_secret="a") != Settings(slack_signing_secret="b")
+    assert Settings(slack_signing_secret="a") == Settings(slack_signing_secret="a")
+
+
+BAD_SECRETS = [
+    "",
+    "   ",
+    SLACK_SECRET + " ",
+    " " + SLACK_SECRET,
+    SLACK_SECRET + "\n",
+    "\t" + SLACK_SECRET,
+    "S3CRET-\u00e9-VALUE",
+    "S3CRET-\x07-VALUE",
+    "S" * 257,
+]
+
+
+@pytest.mark.parametrize("raw", BAD_SECRETS)
+def test_an_unusable_signing_secret_is_refused_and_never_echoed(raw):
+    builders = (
+        lambda: Settings(slack_signing_secret=raw),
+        lambda: Settings.from_env({"API_SLACK_SIGNING_SECRET": raw}),
+    )
+    for build in builders:
+        with pytest.raises(ValidationError) as error:
+            build()
+        text = str(error.value)
+        assert "S3CRET" not in text
+        if raw.strip():
+            assert raw not in text
+            assert raw.strip()[:10] not in text  # pydantic truncates long inputs
+
+
+def test_the_longest_plain_signing_secret_is_accepted():
+    assert Settings(slack_signing_secret="a" * 256).slack_signing_secret is not None
+    assert Settings(slack_signing_secret="a b").slack_signing_secret is not None
+
+
+@pytest.mark.parametrize("value", [0, -1, 301, 1000])
+def test_a_skew_outside_1_to_300_is_refused_not_clamped(value):
+    with pytest.raises(ValidationError):
+        Settings(slack_max_timestamp_skew_seconds=value)
+
+
+@pytest.mark.parametrize("raw", ["abc", "", "1.5", "301", "0"])
+def test_a_bad_skew_from_the_environment_is_refused(raw):
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_SLACK_MAX_TIMESTAMP_SKEW_SECONDS": raw})
+
+
+def test_the_skew_limits_are_the_verifiers_limits():
+    assert Settings(slack_max_timestamp_skew_seconds=1).slack_max_timestamp_skew_seconds == 1
+    top = Settings(slack_max_timestamp_skew_seconds=MAX_SKEW_SECONDS)
+    assert top.slack_max_timestamp_skew_seconds == 300
+    with pytest.raises(ValidationError):
+        Settings(slack_max_timestamp_skew_seconds=MAX_SKEW_SECONDS + 1)
+
+
+@pytest.mark.parametrize("team", VALID_TEAMS)
+def test_a_valid_team_id_is_accepted(team):
+    assert Settings(slack_team_ids=(team,)).slack_team_ids == (team,)
+
+
+@pytest.mark.parametrize("team", INVALID_TEAMS)
+def test_an_invalid_team_id_is_refused(team):
+    with pytest.raises(ValidationError):
+        Settings(slack_team_ids=(team,))
+
+
+@pytest.mark.parametrize("team", VALID_TEAMS + INVALID_TEAMS)
+def test_settings_and_the_link_file_agree_on_what_a_team_id_is(team):
+    try:
+        Settings(slack_team_ids=(team,))
+        in_settings = True
+    except ValidationError:
+        in_settings = False
+    document = {
+        "links": [
+            {"link_id": "a-1", "team_id": team, "user_id": "U0000ALICE", "principal": "alice"}
+        ]
+    }
+    try:
+        parse_link_file(json.dumps(document).encode())
+        in_links = True
+    except KeyFileError:
+        in_links = False
+    assert in_settings == in_links == (team in VALID_TEAMS)
+
+
+def test_team_ids_are_unique_and_limited_in_number():
+    with pytest.raises(ValidationError):
+        Settings(slack_team_ids=("T012ABCDE", "T012ABCDE"))
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_SLACK_TEAM_IDS": "T012ABCDE,T012ABCDE"})
+    fifty = tuple(f"T{i:08d}" for i in range(50))
+    assert Settings(slack_team_ids=fifty).slack_team_ids == fifty
+    with pytest.raises(ValidationError):
+        Settings(slack_team_ids=fifty + ("T000000050",))
+
+
+def test_an_empty_team_list_is_allowed_and_means_none():
+    assert Settings.from_env({"API_SLACK_TEAM_IDS": ""}).slack_team_ids == ()
+    assert Settings.from_env({"API_SLACK_TEAM_IDS": " , "}).slack_team_ids == ()
+
+
+def test_an_empty_links_path_is_refused():
+    with pytest.raises(ValidationError):
+        Settings(slack_links_path="")
+    with pytest.raises(ValidationError):
+        Settings.from_env({"API_SLACK_LINKS_PATH": ""})
+
+
+def test_a_misspelt_slack_variable_is_refused_and_names_only_the_key():
+    with pytest.raises(ValueError) as error:
+        Settings.from_env({"API_SLACK_SIGNING_SECRETT": SLACK_SECRET})
+    assert "API_SLACK_SIGNING_SECRETT" in str(error.value)
+    assert SLACK_SECRET not in str(error.value)
+
+
+def test_validation_errors_name_the_field_but_never_the_value():
+    with pytest.raises(ValidationError) as error:
+        Settings.from_env({"API_WORKER_COUNT": "not-a-number-xyz"})
+    text = str(error.value)
+    assert "worker_count" in text
+    assert "not-a-number-xyz" not in text
