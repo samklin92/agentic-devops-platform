@@ -35,13 +35,16 @@ def visible_incident(
     return visible_record(request.app.state.registry, principal, incident_id)
 
 
-def deciding_record(
-    request: Request,
-    record: IncidentRecord = Depends(visible_incident),
-    principal: Principal = Depends(current_principal),
-) -> IncidentRecord:
-    # After visibility, so unknown or invisible ids never create a bucket; before
-    # authorization, so a caller who may not decide cannot hammer the endpoint.
+def charge_and_authorize(
+    request: Request, principal: Principal, record: IncidentRecord
+) -> None:
+    """Charge the decision bucket, then authorize the decision.
+
+    The caller has already authenticated and checked visibility. The bucket
+    is charged after visibility, so unknown or invisible ids never create
+    one, and before authorization, so a caller who may not decide cannot
+    hammer the endpoint. Shared by `deciding_record` and the Slack handler.
+    """
     retry = request.app.state.limiters.decision.consume((principal.id, record.incident_id))
     if retry is not None:
         emit_event(request, "rate_limited", bucket="decision",
@@ -51,6 +54,14 @@ def deciding_record(
         principal, record,
         allow_self_approval=request.app.state.settings.allow_self_approval,
     )
+
+
+def deciding_record(
+    request: Request,
+    record: IncidentRecord = Depends(visible_incident),
+    principal: Principal = Depends(current_principal),
+) -> IncidentRecord:
+    charge_and_authorize(request, principal, record)
     return record
 
 
