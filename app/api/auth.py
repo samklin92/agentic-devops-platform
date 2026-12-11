@@ -82,6 +82,20 @@ class DenyAllAuthenticator:
         return None
 
 
+def charge_principal(request: Request, principal: Principal) -> None:
+    """Take one token from the caller's own bucket, or refuse with 429.
+
+    Shared by `current_principal` and the Slack handler (M4), which resolves
+    its principal without a token. It never touches `request.state`: the
+    caller decides when `principal_id` is set, so the 429 is attributed.
+    """
+    retry = request.app.state.limiters.principal.consume(principal.id)
+    if retry is not None:
+        emit_event(request, "rate_limited", bucket="principal",
+                   retry_after=retry, status=429)
+        raise rate_limited(retry, audited=True)
+
+
 def current_principal(request: Request) -> Principal:
     """Authenticate, then apply the limits that belong to who the caller is.
 
@@ -106,11 +120,7 @@ def current_principal(request: Request) -> Principal:
                    retry_after=retry, status=429)
         raise rate_limited(retry, audited=True) from None
     request.state.principal_id = principal.id
-    retry = state.limiters.principal.consume(principal.id)
-    if retry is not None:
-        emit_event(request, "rate_limited", bucket="principal",
-                   retry_after=retry, status=429)
-        raise rate_limited(retry, audited=True)
+    charge_principal(request, principal)
     return principal
 
 
