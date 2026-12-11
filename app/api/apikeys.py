@@ -57,7 +57,7 @@ MAX_FILE_BYTES = 1_048_576
 MAX_KEYS = 1000
 
 _TOKEN = re.compile(r"^adp_[A-Za-z0-9_-]{43}$")
-_PRINCIPAL = re.compile(r"^[A-Za-z0-9._@:-]{1,128}$")
+PRINCIPAL_PATTERN = re.compile(r"^[A-Za-z0-9._@:-]{1,128}$")
 _KEY_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -110,7 +110,7 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _no_duplicate_fields(pairs: list[tuple[str, Any]]) -> dict:
+def no_duplicate_fields(pairs: list[tuple[str, Any]]) -> dict:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
@@ -119,13 +119,13 @@ def _no_duplicate_fields(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
-def _object(value: Any, allowed: set[str], required: set[str], where: str) -> dict:
+def strict_object(value: Any, allowed: set[str], required: set[str], where: str) -> dict:
     if not isinstance(value, dict) or set(value) - allowed or required - set(value):
         raise KeyFileError("invalid_structure", where)
     return value
 
 
-def _expiry(value: Any, where: str) -> datetime:
+def parse_expiry(value: Any, where: str) -> datetime:
     if not isinstance(value, str):
         raise KeyFileError("invalid_expiry", where)
     try:
@@ -142,12 +142,12 @@ def parse_key_file(raw: bytes) -> KeySet:
     if len(raw) > MAX_FILE_BYTES:
         raise KeyFileError("file_too_large")
     try:
-        data = json.loads(raw, object_pairs_hook=_no_duplicate_fields)
+        data = json.loads(raw, object_pairs_hook=no_duplicate_fields)
     except KeyFileError:
         raise
     except (ValueError, UnicodeDecodeError):
         raise KeyFileError("invalid_json") from None
-    data = _object(data, {"principals", "keys"}, {"principals", "keys"}, "file")
+    data = strict_object(data, {"principals", "keys"}, {"principals", "keys"}, "file")
 
     principals: list[tuple[str, frozenset[str]]] = []
     names: set[str] = set()
@@ -155,9 +155,9 @@ def parse_key_file(raw: bytes) -> KeySet:
         raise KeyFileError("invalid_structure", "principals")
     for name, spec in data["principals"].items():
         where = "principals"
-        if not isinstance(name, str) or not _PRINCIPAL.fullmatch(name):
+        if not isinstance(name, str) or not PRINCIPAL_PATTERN.fullmatch(name):
             raise KeyFileError("invalid_principal", where)
-        spec = _object(spec, {"roles"}, {"roles"}, where)
+        spec = strict_object(spec, {"roles"}, {"roles"}, where)
         roles = spec["roles"]
         if (
             not isinstance(roles, list)
@@ -177,7 +177,7 @@ def parse_key_file(raw: bytes) -> KeySet:
     hashes: set[str] = set()
     for index, item in enumerate(data["keys"]):
         where = f"keys[{index}]"
-        item = _object(
+        item = strict_object(
             item,
             {"key_id", "principal", "sha256", "expires_at", "disabled"},
             {"key_id", "principal", "sha256"},
@@ -199,7 +199,7 @@ def parse_key_file(raw: bytes) -> KeySet:
             raise KeyFileError("duplicate_key_hash", where)
         ids.add(key_id)
         hashes.add(digest)
-        expires = _expiry(item["expires_at"], where) if "expires_at" in item else None
+        expires = parse_expiry(item["expires_at"], where) if "expires_at" in item else None
         keys.append(KeyEntry(key_id, principal, digest, expires, disabled))
     return KeySet(tuple(principals), tuple(keys))
 
