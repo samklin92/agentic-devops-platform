@@ -35,3 +35,7 @@ Thumbs.db
 # Real API-key files (the example in docs/ is committed)
 api_keys.json
 api_keys.local.json
+
+# Real Slack link files (the example in docs/ is committed)
+slack_links.json
+slack_links.local.json

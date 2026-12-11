@@ -1,0 +1,18 @@
+{
+  "links": [
+    {
+      "link_id": "alice-slack-1",
+      "team_id": "T0EXAMPLE1",
+      "user_id": "U0EXAMPLE1",
+      "principal": "alice",
+      "expires_at": "2027-06-01T00:00:00Z",
+      "disabled": false
+    },
+    {
+      "link_id": "alice-slack-2",
+      "team_id": "T0EXAMPLE1",
+      "user_id": "U0EXAMPLE2",
+      "principal": "alice"
+    }
+  ]
+}
