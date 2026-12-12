@@ -11,7 +11,7 @@ A principal sees only the incidents it created or may decide.
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, NoReturn, Protocol
 
 from fastapi import Depends, Request
 
@@ -82,6 +82,29 @@ class DenyAllAuthenticator:
         return None
 
 
+def refuse_unauthenticated(
+    request: Request, error: ApiError, *, reason: str | None = None
+) -> NoReturn:
+    """Charge a failed authentication to the client's address, then refuse.
+
+    Within the budget the caller's own 401 is raised, audited; past it the
+    answer is 429. A valid login never comes through here, so one caller's
+    failures cannot lock others out of a shared address. Shared by
+    `current_principal` and the Slack handler, whose signature failures are
+    the same kind of event. `reason`, a fixed code for the audit log only, is
+    recorded on the 401 event.
+    """
+    retry = request.app.state.limiters.auth_failures.consume(client_key(request))
+    if retry is None:
+        error.audited = True
+        fields = {} if reason is None else {"reason": reason}
+        emit_event(request, "authentication_failed", status=401, code=error.code, **fields)
+        raise error
+    emit_event(request, "rate_limited", bucket="auth_failures",
+               retry_after=retry, status=429)
+    raise rate_limited(retry, audited=True) from None
+
+
 def charge_principal(request: Request, principal: Principal) -> None:
     """Take one token from the caller's own bucket, or refuse with 429.
 
@@ -111,14 +134,7 @@ def current_principal(request: Request) -> Principal:
     except ApiError as error:
         if error.status_code != 401:
             raise
-        retry = state.limiters.auth_failures.consume(client_key(request))
-        if retry is None:
-            error.audited = True
-            emit_event(request, "authentication_failed", status=401, code=error.code)
-            raise
-        emit_event(request, "rate_limited", bucket="auth_failures",
-                   retry_after=retry, status=429)
-        raise rate_limited(retry, audited=True) from None
+        refuse_unauthenticated(request, error)
     request.state.principal_id = principal.id
     charge_principal(request, principal)
     return principal
