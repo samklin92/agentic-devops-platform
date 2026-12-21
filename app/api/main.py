@@ -32,6 +32,7 @@ from app.api.settings import Settings
 from app.api.slack.interactions import router as slack_router
 from app.api.slack.links import SlackLinks
 from app.api.slack.paths import INTERACTIONS_PATH
+from app.api.slack.responder import SlackResponder
 from app.api.slack.runtime import build_slack_runtime
 from app.supervisor.investigators import Investigator
 
@@ -47,6 +48,7 @@ def create_app(
     limiters: Limiters | None = None,
     audit_sink: AuditSink | None = None,
     slack_links: SlackLinks | None = None,
+    slack_responder: SlackResponder | None = None,
     slack_clock: Callable[[], float] | None = None,
     slack_monotonic: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -73,6 +75,9 @@ def create_app(
         yield
         if owns_runner:
             runner.shutdown()
+        # After the graph's runner, so a finishing decision can still reply.
+        if app.state.slack is not None:
+            app.state.slack.runner.shutdown()
 
     docs = {} if settings.expose_docs else {
         "docs_url": None, "redoc_url": None, "openapi_url": None,
@@ -113,7 +118,8 @@ def create_app(
     app.state.slack = None
     if settings.slack_enabled:
         app.state.slack = build_slack_runtime(
-            settings, links=slack_links, clock=slack_clock, monotonic=slack_monotonic)
+            settings, links=slack_links, responder=slack_responder,
+            clock=slack_clock, monotonic=slack_monotonic)
         app.include_router(slack_router)
 
     @app.get("/health")

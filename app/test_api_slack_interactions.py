@@ -1,4 +1,4 @@
-"""The Slack endpoint up to validation (4c-5a): it decides nothing."""
+"""The Slack endpoint up to validation; decisions are in the approval tests."""
 
 import hashlib
 import hmac
@@ -9,11 +9,11 @@ import urllib.parse
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import routes_decisions
 from app.api.main import create_app
 from app.api.settings import Settings
 from app.api.slack import interactions
 from app.api.slack.paths import INTERACTIONS_PATH
+from app.test_api_slack_support import RecordingResponder
 from app.test_supervisor_graph import FakeInvestigator, crash_loop_finding
 
 SECRET = "test-signing-secret"
@@ -43,6 +43,7 @@ def build(tmp_path, *, clock=lambda: NOW, monotonic=None, **overrides):
     sink = Sink()
     app = create_app(Settings(**values), audit_sink=sink, slack_clock=clock,
                      slack_monotonic=monotonic,
+                     slack_responder=RecordingResponder(),
                      investigators={"kubernetes": FakeInvestigator(crash_loop_finding())})
     return app, sink
 
@@ -248,28 +249,21 @@ def test_another_app_or_workspace_is_refused(made, changes, reason):
 
 
 @pytest.mark.parametrize("button, approve", [("adp_approve", True), ("adp_reject", False)])
-def test_a_valid_interaction_sets_identity_and_decides_nothing(
+def test_a_valid_interaction_sets_identity_and_is_handed_on(
         made, monkeypatch, button, approve):
-    identities, parsed, decisions = [], [], []
-    real_parse = interactions.parse_interaction
-
-    def parse(*args, **kwargs):
-        parsed.append(real_parse(*args, **kwargs))
-        return parsed[-1]
-
-    monkeypatch.setattr(interactions, "parse_interaction", parse)
+    identities, handed = [], []
     monkeypatch.setattr(interactions, "set_slack_identity",
                         lambda request, team, user: identities.append((team, user)))
-    monkeypatch.setattr(routes_decisions, "submit_decision",
-                        lambda *a, **k: decisions.append(a))
+    monkeypatch.setattr(interactions, "decide",
+                        lambda request, found, deadline: handed.append(found))
     client, sink = made()
     actions = [{"action_id": button, "value": f"{INCIDENT}:{ACTION}"}]
     response = send(client, form(document(actions=actions)))
     assert (response.status_code, response.content) == (200, b"")
     assert identities == [(TEAM, USER)]
-    [found] = parsed
+    [found] = handed
     assert (found.approve, found.incident_id, found.action_id) == (approve, INCIDENT, ACTION)
-    assert decisions == [] and sink.events == []
+    assert sink.events == []
 
 
 # ---- containment ----

@@ -5,9 +5,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from app.api.runner import BoundedRunner
 from app.api.settings import Settings
 from app.api.slack.links import SlackLinks
 from app.api.slack.replay import ReplayCache, ttl_for_skew
+from app.api.slack.responder import SlackResponder, UrllibResponder
 
 logger = logging.getLogger("app.api")
 
@@ -22,12 +24,15 @@ class SlackRuntime:
     replay: ReplayCache
     clock: Callable[[], float]  # wall clock, for signature timestamps
     monotonic: Callable[[], float]
+    runner: BoundedRunner  # the reply pool, separate from the graph's
+    responder: SlackResponder
 
 
 def build_slack_runtime(
     settings: Settings,
     *,
     links: SlackLinks | None = None,
+    responder: SlackResponder | None = None,
     clock: Callable[[], float] | None = None,
     monotonic: Callable[[], float] | None = None,
 ) -> SlackRuntime:
@@ -53,4 +58,9 @@ def build_slack_runtime(
         replay=ReplayCache(ttl_seconds=ttl_for_skew(skew), clock=monotonic),
         clock=clock,
         monotonic=monotonic,
+        runner=BoundedRunner(
+            settings.slack_responder_workers,
+            settings.slack_responder_capacity - settings.slack_responder_workers,
+            name="slack-responder"),
+        responder=responder or UrllibResponder(),
     )

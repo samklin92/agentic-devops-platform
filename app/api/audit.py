@@ -102,6 +102,8 @@ def build_event(request: Request, name: str, **fields: Any) -> dict[str, Any]:
         event["slack_team"] = team
         event["slack_user"] = user
     incident_id = request.path_params.get("incident_id")
+    if incident_id is None:  # the Slack route: taken from the button value
+        incident_id = getattr(request.state, "incident_id", None)
     if incident_id is not None and "incident_id" not in fields:
         fields["incident_id"] = incident_id
     for key, value in fields.items():

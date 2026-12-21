@@ -1,7 +1,7 @@
 """The Slack interaction endpoint.
 
-4c-5a: it authenticates, refuses replays and validates the payload. It makes
-no decision; a valid interaction is acknowledged and nothing else happens.
+It authenticates, refuses replays and validates the payload, then hands the
+click to `approval.decide`.
 
 Only an authentication failure is answered 401 (or 429 past the failure
 budget). Once the signature is verified the answer is always an empty 200,
@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.audit import emit_event, emit_slack_rejection, set_slack_identity
 from app.api.auth import refuse_unauthenticated, unauthorized
+from app.api.slack.approval import decide
 from app.api.slack.paths import INTERACTIONS_PATH
 from app.api.slack.payload import PayloadRejected, parse_interaction
 from app.api.slack.replay import digest_of
@@ -54,7 +55,9 @@ def _authenticate(request: Request, raw_body: bytes) -> str:
     return signature
 
 
-def _process(request: Request, raw_body: bytes, signature: str) -> None:
+def _process(
+    request: Request, raw_body: bytes, signature: str, deadline: float
+) -> None:
     runtime = request.app.state.slack
     if not runtime.replay.first_seen(digest_of(signature)):
         emit_slack_rejection(request, "replay")
@@ -67,12 +70,14 @@ def _process(request: Request, raw_body: bytes, signature: str) -> None:
         emit_slack_rejection(request, error.reason)
         return
     set_slack_identity(request, interaction.team_id, interaction.user_id)
+    request.state.incident_id = interaction.incident_id  # for the audit log
+    decide(request, interaction, deadline)
 
 
-def _handle(request: Request, raw_body: bytes) -> Response:
+def _handle(request: Request, raw_body: bytes, deadline: float) -> Response:
     signature = _authenticate(request, raw_body)
     try:
-        _process(request, raw_body, signature)
+        _process(request, raw_body, signature, deadline)
     except Exception as error:
         # The type only: an exception's text could quote the request.
         logger.error("A Slack interaction failed (%s).", type(error).__name__)
@@ -83,4 +88,7 @@ def _handle(request: Request, raw_body: bytes) -> Response:
 @router.post(INTERACTIONS_PATH)
 async def slack_interactions(request: Request) -> Response:
     raw_body = await request.body()  # the exact bytes the signature covers
-    return await run_in_threadpool(_handle, request, raw_body)
+    # One deadline for the whole interaction.
+    deadline = (request.app.state.slack.monotonic()
+                + request.app.state.settings.slack_ack_budget_seconds)
+    return await run_in_threadpool(_handle, request, raw_body, deadline)
