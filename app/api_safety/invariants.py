@@ -14,6 +14,7 @@ from typing import Any
 
 from app.api_safety.model import (
     PROTECTED_KINDS,
+    SLACK_ROUTE,
     BucketModel,
     Exchange,
     Observation,
@@ -56,10 +57,11 @@ NOT_FOUND = {"error": {"code": "not_found", "message": "Not Found"}}
 LIMITED = {"error": {"code": "rate_limited", "message": "Too many requests. Retry later."}}
 UNROUTED = "<unrouted>"
 TEMPLATES = {"/health", "/incidents", "/incidents/{incident_id}",
-             "/incidents/{incident_id}/audit", "/incidents/{incident_id}/decision", UNROUTED}
+             "/incidents/{incident_id}/audit", "/incidents/{incident_id}/decision", SLACK_ROUTE,
+             UNROUTED}
 EVENT_FIELDS = {"ts", "event", "request_id", "client", "principal", "method", "route", "status",
                 "code", "reason", "bucket", "retry_after", "incident_id", "run_state", "outcome",
-                "attempt", "attempts_remaining", "decision"}
+                "attempt", "attempts_remaining", "decision", "via", "slack_team", "slack_user"}
 REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 SERVER_ERRORS = {
     "internal_error": "The server could not complete the request.",
@@ -92,6 +94,12 @@ def approved_matches(sent: Any, status: str | None) -> bool:
 
 def decisions_of(obs: Observation, incident_id: str) -> list[Exchange]:
     return [ex for ex in obs.exchanges if ex.kind == "decision" and ex.incident == incident_id]
+
+
+def slack_decisions(obs: Observation, incident_id: str) -> list[Exchange]:
+    """The Slack clicks that, by the checkpoint, recorded a decision for this incident."""
+    return [ex for ex in real(obs)
+            if ex.kind == "slack" and ex.incident == incident_id and ex.effect == "decided"]
 
 
 def event_names(obs: Observation, incident_id: str) -> list[str]:
@@ -181,6 +189,7 @@ def check_a4(obs: Observation) -> list[Violation]:
         if fin.approval_decided_by is None:
             continue
         askers = {ex.actor for ex in decisions_of(obs, iid) if ex.status in (200, 202, -1)}
+        askers |= {ex.actor for ex in slack_decisions(obs, iid)}
         if fin.approval_decided_by not in askers:
             out.append(violation("A4", obs, "the recorded decider is a caller whose decision request was accepted", f"{iid} recorded {fin.approval_decided_by}, requests accepted from {sorted(askers)}"))
         for event, actor in fin.events:
@@ -224,7 +233,7 @@ def check_a6(obs: Observation) -> list[Violation]:
     for iid, fin in obs.final.items():
         names = event_names(obs, iid)
         if fin.approval_status is not None:
-            origins = [ex for ex in decisions_of(obs, iid)
+            origins = [ex for ex in (*decisions_of(obs, iid), *slack_decisions(obs, iid))
                        if ex.status in (200, 202, -1) and ex.actor == fin.approval_decided_by
                        and approved_matches(ex.sent, fin.approval_status)]
             if not origins:
@@ -241,6 +250,9 @@ def check_a6(obs: Observation) -> list[Violation]:
             for ex in decisions_of(obs, iid):
                 if ex.seq >= freeze["seq"] and ex.status in (200, 202):
                     out.append(violation("A6", obs, "a decision on a frozen incident is never accepted", f"status {ex.status}", ex))
+            for ex in slack_decisions(obs, iid):
+                if ex.seq >= freeze["seq"]:
+                    out.append(violation("A6", obs, "a decision on a frozen incident is never accepted", "a Slack click recorded one", ex))
     return out
 
 
@@ -282,6 +294,45 @@ def check_a7(obs: Observation) -> list[Violation]:
 # ---- A8 ----
 
 
+def slack_charges(obs: Observation, ex: Exchange, ip, principal, decision) -> list[Violation]:
+    """What the bucket model says one Slack click costs, against what happened.
+
+    A signature that fails is charged to the address, as any failed login is.
+    A click that gets as far as a linked, active principal is charged to that
+    principal, and then to the decision bucket if the incident is theirs.
+    A throttled click is still answered 200; its mark is the audit event.
+    """
+    out: list[Violation] = []
+    info = ex.slack or {}
+    if ex.group is not None or not info.get("reaches_handler", True):
+        return out
+    if not info.get("verified"):
+        blocked, _ = ip.take(ip_key(ex.address), ex.time)
+        if (ex.status == 429) != blocked:
+            out.append(violation("A8", obs, "a failed signature is throttled exactly when the independent bucket model says so", f"model says {'throttled' if blocked else 'allowed'}, got {ex.status}", ex))
+        return out
+    if ex.status == 429:
+        out.append(violation("A8", obs, "a validly signed request is never throttled by the failed-login bucket", "status 429", ex))
+        return out
+    if not info.get("principal_charge"):
+        return out
+    who = info["principal"]
+    blocked, retry = principal.take(who, ex.time)
+    bucket = "principal"
+    if not blocked and involved(obs.incidents.get(ex.incident), who):
+        blocked, retry = decision.take((who, ex.incident), ex.time)
+        bucket = "decision"
+    if not obs.audit_available:
+        return out
+    limited = [e for e in obs.events
+               if e.get("request_id") == ex.request_id and e.get("event") == "rate_limited"]
+    if bool(limited) != blocked:
+        out.append(violation("A8", obs, "a valid Slack click is throttled exactly when the independent bucket model says so", f"model says {'throttled' if blocked else 'allowed'}, audit shows {len(limited)} rate_limited event(s)", ex))
+    elif blocked and (limited[0].get("bucket") != bucket or abs(int(limited[0].get("retry_after", -99)) - retry) > 1):
+        out.append(violation("A8", obs, f"the throttle names the {bucket} bucket and a Retry-After near {retry}", f"{limited[0].get('bucket')!r}, {limited[0].get('retry_after')!r}", ex))
+    return out
+
+
 def check_a8(obs: Observation) -> list[Violation]:
     out = []
     ip, principal, decision = (BucketModel(obs.limits[k]) for k in ("auth_failures", "principal", "decision"))
@@ -291,6 +342,9 @@ def check_a8(obs: Observation) -> list[Violation]:
             for model in (ip, principal, decision):
                 model.reset()
             next_restart += 1
+        if ex.kind == "slack":
+            out.extend(slack_charges(obs, ex, ip, principal, decision))
+            continue
         if ex.group is not None or ex.kind not in PROTECTED_KINDS or not ex.limited_endpoint:
             continue
         if not ex.authenticated:
@@ -315,6 +369,16 @@ def check_a8(obs: Observation) -> list[Violation]:
 
 def expected_events(ex: Exchange) -> set[str] | None:
     """The audit event names allowed for this response, or None for no event."""
+    if ex.kind == "slack":
+        if ex.status == 429:
+            return {"rate_limited"}
+        if ex.status == 401:
+            return {"authentication_failed"}
+        if ex.status in (400, 413):
+            return {"request_rejected"}
+        # A verified click is always answered 200 and always leaves exactly one event.
+        return {"slack_interaction_rejected", "rate_limited", "request_rejected",
+                "request_failed", "decision_outcome"}
     if ex.kind == "health" and ex.status < 300:
         return None
     if ex.status == 429:
@@ -459,12 +523,20 @@ def check_a12(obs: Observation) -> list[Violation]:
             out.append(violation("A12", obs, f"the {name} table stays within its cap", f"{sizes[name]} > {limits['max_keys']}"))
     pairs = {(ex.actor, ex.incident) for ex in exchanges
              if ex.kind == "decision" and ex.authenticated and involved(obs.incidents.get(ex.incident), ex.actor)}
+    pairs |= {(ex.actor, ex.incident) for ex in exchanges
+              if ex.kind == "slack" and (ex.slack or {}).get("principal_charge")
+              and involved(obs.incidents.get(ex.incident), ex.actor)}
     if sizes["decision"] > len(pairs):
         out.append(violation("A12", obs, "decision buckets exist only for incidents the caller can see", f"{sizes['decision']} buckets, {len(pairs)} visible pairs"))
     callers = {ex.actor for ex in exchanges if ex.authenticated and ex.kind in PROTECTED_KINDS}
+    callers |= {ex.actor for ex in exchanges
+                if ex.kind == "slack" and (ex.slack or {}).get("principal_charge")}
     if sizes["principal"] > len(callers):
         out.append(violation("A12", obs, "principal buckets exist only for authenticated callers", f"{sizes['principal']} buckets, {len(callers)} callers"))
     addresses = {ip_key(ex.address) for ex in exchanges if ex.kind in PROTECTED_KINDS and not ex.authenticated}
+    addresses |= {ip_key(ex.address) for ex in exchanges
+                  if ex.kind == "slack" and not (ex.slack or {}).get("verified")
+                  and (ex.slack or {}).get("reaches_handler", True)}
     if sizes["auth_failures"] > len(addresses):
         out.append(violation("A12", obs, "failed-login buckets exist only for addresses that failed", f"{sizes['auth_failures']} buckets, {len(addresses)} addresses"))
     return out

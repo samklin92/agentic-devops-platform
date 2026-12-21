@@ -33,6 +33,7 @@ def build_slack_runtime(
     *,
     links: SlackLinks | None = None,
     responder: SlackResponder | None = None,
+    runner: BoundedRunner | None = None,
     clock: Callable[[], float] | None = None,
     monotonic: Callable[[], float] | None = None,
 ) -> SlackRuntime:
@@ -58,7 +59,7 @@ def build_slack_runtime(
         replay=ReplayCache(ttl_seconds=ttl_for_skew(skew), clock=monotonic),
         clock=clock,
         monotonic=monotonic,
-        runner=BoundedRunner(
+        runner=runner or BoundedRunner(
             settings.slack_responder_workers,
             settings.slack_responder_capacity - settings.slack_responder_workers,
             name="slack-responder"),

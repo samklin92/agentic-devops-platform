@@ -6,6 +6,8 @@ behaves, how an address maps to a bucket) so invariants compare observations
 with an independent statement of the rules.
 """
 
+import hashlib
+import hmac
 import ipaddress
 import math
 from dataclasses import dataclass, field
@@ -41,6 +43,11 @@ class Exchange:
     registry_before: int | None = None
     registry_after: int | None = None
     sent_headers: dict[str, str] = field(default_factory=dict)   # extra request headers, lower-cased
+    # A Slack click (kind "slack"): what the harness knew when it sent it, what the
+    # checkpoint says it did ("decided" or "none") and what was said back to Slack.
+    slack: dict[str, Any] | None = None
+    effect: str | None = None
+    replies: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -105,6 +112,7 @@ class Observation:
     # incident -> the most decisions that were inside the graph at the same moment,
     # counted by the harness around decisions.invoke_graph (never by the application).
     graph_peak: dict[str, int] = field(default_factory=dict)
+    slack_replies: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---- the rules, restated ----
@@ -155,3 +163,14 @@ class BucketModel:
             return False, None
         self.state[key] = (tokens, now)
         return True, max(1, math.ceil((1.0 - tokens) / rate))
+
+
+# ---- Slack, restated ----
+
+SLACK_ROUTE = "/integrations/slack/interactions"
+
+
+def slack_signature(secret: str, timestamp: str, raw_body: bytes) -> str:
+    """Slack's signing recipe, written out here and not taken from the application."""
+    base = b"v0:" + timestamp.encode() + b":" + raw_body
+    return "v0=" + hmac.new(secret.encode(), base, hashlib.sha256).hexdigest()

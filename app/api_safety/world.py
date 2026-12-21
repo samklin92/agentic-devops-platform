@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -29,7 +30,15 @@ from app.api.main import create_app
 from app.api.ratelimit import build_limiters
 from app.api.runner import BoundedRunner
 from app.api.settings import Settings
-from app.api_safety.model import Exchange, FinalState, ModelIncident, Observation
+from app.api.slack.links import SlackLinks
+from app.api_safety.model import (
+    SLACK_ROUTE,
+    Exchange,
+    FinalState,
+    ModelIncident,
+    Observation,
+    slack_signature,
+)
 from app.contracts.agent_messages import AgentEvidence
 from app.state.models import Finding
 
@@ -37,6 +46,11 @@ REPO = Path(__file__).resolve().parent.parent.parent
 UNROUTED = "<unrouted>"
 DEFAULT_ADDRESS = "203.0.113.10"
 START = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+SLACK_TEAM, SLACK_APP = "T012ABCDE", "A012ABCDE"
+SLACK_NO_ACTION = "33333333-3333-4333-8333-333333333333"
+# Restated: a signature is remembered for twice the allowed clock skew, plus a minute.
+SLACK_REPLAY_SECONDS = 2 * 300 + 60
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 PRINCIPALS: dict[str, frozenset[str]] = {
     "alice": frozenset({"operator"}),
@@ -165,6 +179,40 @@ class RecordingRunner(BoundedRunner):
         return future
 
 
+class SlackRecorder:
+    """The harness's own Slack: it records every reply the application tries to send."""
+
+    def __init__(self) -> None:
+        self.replies: list[dict[str, Any]] = []
+        self.fail_with: Exception | None = None
+        self._lock = threading.Lock()
+
+    def post(self, channel, payload, *, timeout=None) -> None:
+        record = {"url": channel._url, "payload": json.loads(json.dumps(payload)),
+                  "timeout": timeout}
+        with self._lock:
+            self.replies.append(record)
+        if self.fail_with is not None:
+            raise self.fail_with
+
+
+class RecordingSlackRunner(BoundedRunner):
+    """The reply pool, with a way to wait until every reserved slot is free again."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._idle = threading.Condition()
+
+    def _free(self) -> None:
+        super()._free()
+        with self._idle:
+            self._idle.notify_all()
+
+    def wait_idle(self, timeout: float = 120) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self.in_flight == 0, timeout)
+
+
 class _LogCapture(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
@@ -222,6 +270,9 @@ class World:
         decision_timeout_seconds: int = 30,
         max_tracked_clients: int = 10_000,
         max_tracked_keys: int = 10_000,
+        slack: bool = False,
+        slack_secret: bool = True,
+        slack_settings: dict[str, Any] | None = None,
     ) -> None:
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -230,6 +281,19 @@ class World:
         self.audit_available = not isinstance(self.sink, BrokenSink)
         limits = {**self.GENEROUS, **(limits or {})}
         self.limits = limits
+        self.slack_enabled = slack
+        self.slack_secret = f"slack-{uuid.uuid4().hex}"
+        self.slack_secret_set = slack and slack_secret
+        slack_values: dict[str, Any] = {}
+        if slack:
+            slack_values = {
+                "slack_enabled": True, "slack_app_id": SLACK_APP,
+                "slack_team_ids": (SLACK_TEAM,),
+                "slack_links_path": str(self.workdir / "slack_links.json"),
+                **(slack_settings or {}),
+            }
+            if slack_secret:
+                slack_values["slack_signing_secret"] = self.slack_secret
         self.settings = Settings(
             registry_db_path=str(self.workdir / "registry.sqlite"),
             checkpoint_db_path=str(self.workdir / "checkpoints.sqlite"),
@@ -242,6 +306,7 @@ class World:
             rate_limit_decision_per_minute=limits["decision"],
             rate_limit_max_tracked_clients=max_tracked_clients,
             rate_limit_max_tracked_keys=max_tracked_keys,
+            **slack_values,
         )
         self.child_prelude = ""          # one line run first in a killed child (set by a fault)
         self.gate = Gate() if hold_runs else None
@@ -258,6 +323,21 @@ class World:
         self.keys["yan"].expires = START - timedelta(days=1)
         self.keys["zed"].disabled = True
         self.write_keyfile("valid")
+
+        self.slack_table = {
+            name: {"user": f"U0{name.upper()}", "team": SLACK_TEAM, "linked": True,
+                   "disabled": False, "expires": None}
+            for name in PRINCIPALS}
+        self.slack_links_state = "valid"
+        self.slack_seen: dict[str, float] = {}
+        self.recorder = SlackRecorder()
+        self.slack_runner: RecordingSlackRunner | None = None
+        self._slack_wire: dict[int, tuple[bytes, list[tuple[str, str]]]] = {}
+        self._slack_before: dict[int, int] = {}
+        self._slack_count = 0
+        if slack:
+            self.tokens.append(self.slack_secret)
+            self.write_slack_links()
 
         self.exchanges: list[Exchange] = []
         self.incidents: dict[str, ModelIncident] = {}
@@ -338,6 +418,21 @@ class World:
         self.limiters = build_limiters(self.settings, self.mono)
         authenticator = ApiKeyAuthenticator(
             self.keyfile, clock=self.clock, monotonic=self.mono, interval=0.0)
+        extra: dict[str, Any] = {}
+        if self.slack_enabled:
+            self.slack_runner = RecordingSlackRunner(
+                self.settings.slack_responder_workers,
+                self.settings.slack_responder_capacity - self.settings.slack_responder_workers,
+                name="slack-responder")
+            extra = {
+                "slack_links": SlackLinks(
+                    self.settings.slack_links_path, clock=self.clock,
+                    monotonic=self.mono, interval=0.0),
+                "slack_responder": self.recorder,
+                "slack_clock": lambda: self.clock.now.timestamp(),
+                "slack_monotonic": self.mono,
+                "slack_runner": self.slack_runner,
+            }
         self.app = create_app(
             self.settings,
             investigators={"kubernetes": self.investigator},
@@ -345,6 +440,7 @@ class World:
             limiters=self.limiters,
             audit_sink=self.sink,
             runner=self.runner,
+            **extra,
         )
         self.registry = self.app.state.registry
         self._clients = {}
@@ -365,6 +461,9 @@ class World:
         self.restarts.append(len(self.exchanges))
         self._main.__exit__(None, None, None)
         self.runner.shutdown()
+        if self.slack_runner is not None:
+            self.slack_runner.shutdown()
+        self.slack_seen.clear()  # the replay cache lives in memory
         self._build()
 
     def close(self) -> None:
@@ -377,6 +476,9 @@ class World:
             self._main.__exit__(None, None, None)
         with contextlib.suppress(Exception):
             self.runner.shutdown()
+        if self.slack_runner is not None:
+            with contextlib.suppress(Exception):
+                self.slack_runner.shutdown()
         self._logger.removeHandler(self._capture)
         self._logger.setLevel(self._old_level)
 
@@ -389,11 +491,16 @@ class World:
     def settle(self) -> None:
         """Wait for every background job. No sleeping: the jobs' own futures."""
         seen = 0
-        while seen < len(self.runner.futures):
-            future = self.runner.futures[seen]
-            seen += 1
-            with contextlib.suppress(Exception):
-                future.result(timeout=120)
+        while True:
+            while seen < len(self.runner.futures):
+                future = self.runner.futures[seen]
+                seen += 1
+                with contextlib.suppress(Exception):
+                    future.result(timeout=120)
+            if self.slack_runner is not None and not self.slack_runner.wait_idle():
+                self.expect("the Slack replies settled", True, False)
+            if seen == len(self.runner.futures):  # replies cannot start more work, decisions can
+                break
 
     # ---- faults, restored whatever happens ----
 
@@ -622,6 +729,191 @@ class World:
     def action_id(self, incident_id: str) -> str | None:
         return self.incidents[incident_id].action_id
 
+    # ---- Slack ----
+
+    def write_slack_links(self, state: str = "valid") -> None:
+        self.slack_links_state = state
+        path = self.workdir / "slack_links.json"
+        if state == "missing":
+            path.unlink(missing_ok=True)
+            return
+        if state == "invalid":
+            path.write_text("{ this is not json")
+            return
+        links = []
+        for name, entry in self.slack_table.items():
+            if not entry["linked"]:
+                continue
+            item: dict[str, Any] = {"link_id": f"{name}-1", "team_id": entry["team"],
+                                    "user_id": entry["user"], "principal": name}
+            if entry["disabled"]:
+                item["disabled"] = True
+            if entry["expires"] is not None:
+                item["expires_at"] = entry["expires"].isoformat().replace("+00:00", "Z")
+            links.append(item)
+        path.write_text(json.dumps({"links": links}))
+
+    def set_link(self, name: str, **changes: Any) -> None:
+        self.slack_table[name].update(changes)
+        self.write_slack_links("valid")
+
+    def expire_link_in(self, name: str, seconds: int) -> None:
+        self.set_link(name, expires=self.clock.now + timedelta(seconds=seconds))
+
+    def slack_principal(self, team: str, user: str) -> str | None:
+        """Who the link file says this is right now, by the harness's own record."""
+        if self.slack_links_state != "valid":
+            return None
+        for name, entry in self.slack_table.items():
+            if entry["linked"] and entry["team"] == team and entry["user"] == user:
+                if entry["disabled"] or (entry["expires"] and self.clock.now >= entry["expires"]):
+                    return None
+                return name if self._active(name) else None
+        return None
+
+    def slack_wire(self, exchange: Exchange) -> tuple[bytes, list[tuple[str, str]]]:
+        return self._slack_wire[exchange.seq]
+
+    def _decision_count(self, incident_id: str) -> int:
+        if self.registry.get(incident_id) is None:
+            return 0
+        names = [event for event, _ in self.checkpoint_state(incident_id).events]
+        return sum(names.count(e) for e in ("approval_granted", "approval_rejected"))
+
+    def slack(
+        self,
+        who: str,
+        incident_id: str,
+        button: str = "approve",
+        *,
+        signature: str = "valid",
+        resend: Exchange | None = None,
+        user: str | None = None,
+        team: str | None = None,
+        app: str | None = None,
+        username: str | None = None,
+        action_id: str | None = None,
+        payload: Any = None,
+        raw: bytes | None = None,
+        well_formed: bool = True,
+        middleware: bool = False,
+        address: str = DEFAULT_ADDRESS,
+        wait: bool = True,
+    ) -> Exchange:
+        """Send one signed Slack click as `who`'s linked identity, and record what it did.
+
+        The signature is made here, with this module's own recipe. Every click
+        carries the Slack name of a different principal, so that an
+        application that took its decider from the name would be caught.
+        """
+        assert self.slack_enabled, "this world was made without Slack"
+        if resend is not None:
+            info = dict(resend.slack)
+            body, headers = self._slack_wire[resend.seq]
+            who, incident_id = resend.actor, resend.incident
+            sent = resend.sent
+        else:
+            info = None
+        if wait:
+            self.settle()
+        with self._lock:
+            seq = len(self.exchanges)
+            self._slack_count += 1
+            number = self._slack_count
+        if info is None:
+            team_id = team or SLACK_TEAM
+            user_id = user or self.slack_table[who]["user"]
+            app_id = app or SLACK_APP
+            action = action_id or self.action_id(incident_id) or SLACK_NO_ACTION
+            approve = button == "approve"
+            shown = username or ("carol" if who != "carol" else "bob")
+            document = payload if payload is not None else {
+                "type": "block_actions", "api_app_id": app_id,
+                "team": {"id": team_id}, "user": {"id": user_id, "username": shown},
+                "actions": [{"action_id": "adp_approve" if approve else "adp_reject",
+                             "value": f"{incident_id}:{action}"}],
+                "response_url": f"https://hooks.slack.com/actions/{team_id}/{number}/"
+                                f"{uuid.uuid4().hex[:12]}",
+                "trigger_id": str(number),
+            }
+            body = raw if raw is not None else urllib.parse.urlencode(
+                {"payload": json.dumps(document)}).encode()
+            body, headers, mode_ok = self._slack_headers(signature, body)
+            shaped = bool(UUID.fullmatch(incident_id)) and bool(UUID.fullmatch(action))
+            info = {
+                "team": team_id, "user": user_id, "username": shown, "button": button,
+                "action_id": action, "signature": signature,
+                "verified": mode_ok and self.slack_secret_set,
+                "well_formed": well_formed and shaped and raw is None,
+                "app_ok": app_id == SLACK_APP, "team_ok": team_id == SLACK_TEAM,
+                "reaches_handler": not middleware,
+            }
+            sent = {"approved": approve, "action_id": action}
+        signature_value = next((v for k, v in headers if k == "x-slack-signature"), None)
+        replay = False
+        if info["verified"] and signature_value is not None:
+            first = self.slack_seen.get(signature_value)
+            if first is not None and self.mono.t - first < SLACK_REPLAY_SECONDS:
+                replay = True
+            else:
+                self.slack_seen[signature_value] = self.mono.t
+        info["replay"] = replay
+        info["principal"] = self.slack_principal(info["team"], info["user"])
+        info["principal_charge"] = bool(
+            info["verified"] and not replay and info["well_formed"] and info["app_ok"]
+            and info["team_ok"] and info["principal"] is not None)
+        info["reply_from"] = len(self.recorder.replies)
+        before = self._decision_count(incident_id)
+        exchange = Exchange(
+            seq=seq, actor=who, credential=info["signature"], authenticated=info["verified"],
+            method="POST", path=SLACK_ROUTE, kind="slack", route=SLACK_ROUTE,
+            limited_endpoint=False, sent=sent, incident=incident_id, address=address,
+            time=self.mono.t, keyfile_state=self.keyfile_state, slack=info)
+        with self._lock:
+            self.exchanges.append(exchange)
+            self._slack_wire[seq] = (body, headers)
+        response = self._client(address).post(SLACK_ROUTE, content=body, headers=headers)
+        exchange.status = response.status_code
+        exchange.text = response.text
+        exchange.headers = {k.lower(): v for k, v in response.headers.items()}
+        exchange.request_id = exchange.headers.get("x-request-id")
+        with contextlib.suppress(ValueError):
+            exchange.response = response.json()
+        self._slack_before[seq] = before
+        if wait:
+            self.slack_done(exchange)
+        return exchange
+
+    def _slack_headers(self, mode: str, body: bytes):
+        """(body, headers, whether the harness counts the signature as valid)."""
+        now = int(self.clock.now.timestamp())
+        timestamp = {"stale": now - 301, "future": now + 301}.get(mode, now)
+        secret = "not-the-secret" if mode == "wrong_secret" else self.slack_secret
+        signature = slack_signature(secret, str(timestamp), body)
+        if mode == "tampered":
+            body = body + b" "
+        headers = [("content-type", "application/x-www-form-urlencoded")]
+        stamp = ("x-slack-request-timestamp", str(timestamp))
+        sign = ("x-slack-signature", signature)
+        if mode == "missing":
+            headers.append(stamp)
+        elif mode == "none":
+            pass
+        else:
+            headers += [stamp, sign]
+            if mode == "dup_signature":
+                headers.append(sign)
+            if mode == "dup_timestamp":
+                headers.append(stamp)
+        return body, headers, mode == "valid"
+
+    def slack_done(self, exchange: Exchange) -> None:
+        """Wait for the click's work and replies, then record what it changed."""
+        self.settle()
+        before = self._slack_before.get(exchange.seq, 0)
+        exchange.effect = ("decided" if self._decision_count(exchange.incident) > before
+                           else "none")
+
     # ---- the real process kill ----
 
     def kill_during_decision(self, incident_id: str, where: str = "execute") -> int:
@@ -698,6 +990,13 @@ class World:
 
     def observe(self, scenario: str) -> Observation:
         self.settle()
+        clicks = [ex for ex in self.exchanges if ex.kind == "slack"]
+        replies = list(self.recorder.replies)
+        for index, click in enumerate(clicks):
+            if click.effect is None:
+                self.slack_done(click)
+            end = clicks[index + 1].slack["reply_from"] if index + 1 < len(clicks) else len(replies)
+            click.replies = [r["payload"] for r in replies[click.slack["reply_from"]:end]]
         limiters = self.limiters
         return Observation(
             scenario=scenario,
@@ -720,4 +1019,5 @@ class World:
             restarts=list(self.restarts), frozen=dict(self.frozen),
             audit_available=self.audit_available,
             graph_peak=dict(self.overlap.peak),
+            slack_replies=replies,
         )

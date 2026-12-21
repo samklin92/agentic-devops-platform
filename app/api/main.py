@@ -49,6 +49,7 @@ def create_app(
     audit_sink: AuditSink | None = None,
     slack_links: SlackLinks | None = None,
     slack_responder: SlackResponder | None = None,
+    slack_runner: BoundedRunner | None = None,
     slack_clock: Callable[[], float] | None = None,
     slack_monotonic: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -57,6 +58,7 @@ def create_app(
         investigators if investigators is not None else default_investigators()
     )
     owns_runner = runner is None
+    owns_slack_runner = slack_runner is None
     registry = registry or SqliteIncidentRegistry(settings.registry_db_path)
     runner = runner or BoundedRunner(settings.worker_count, settings.queue_limit)
     initialize_checkpoint_db(settings.checkpoint_db_path)
@@ -76,7 +78,7 @@ def create_app(
         if owns_runner:
             runner.shutdown()
         # After the graph's runner, so a finishing decision can still reply.
-        if app.state.slack is not None:
+        if app.state.slack is not None and owns_slack_runner:
             app.state.slack.runner.shutdown()
 
     docs = {} if settings.expose_docs else {
@@ -118,7 +120,7 @@ def create_app(
     app.state.slack = None
     if settings.slack_enabled:
         app.state.slack = build_slack_runtime(
-            settings, links=slack_links, responder=slack_responder,
+            settings, links=slack_links, responder=slack_responder, runner=slack_runner,
             clock=slack_clock, monotonic=slack_monotonic)
         app.include_router(slack_router)
 
