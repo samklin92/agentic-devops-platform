@@ -388,3 +388,87 @@ def test_validation_errors_name_the_field_but_never_the_value():
     text = str(error.value)
     assert "worker_count" in text
     assert "not-a-number-xyz" not in text
+
+
+# ---- Slack runtime settings (4c-4) ----
+
+SLACK_ON = {"slack_enabled": True, "slack_app_id": "A012ABCDE",
+            "slack_team_ids": ("T012ABCDE",)}
+
+
+def test_the_slack_runtime_settings_have_bounded_defaults():
+    settings = Settings()
+    assert settings.slack_enabled is False
+    assert settings.slack_app_id is None
+    assert settings.slack_ack_budget_seconds == 2.0
+    assert settings.slack_max_body_bytes == 65_536
+    assert settings.slack_responder_workers == 2
+    assert settings.slack_responder_capacity == 32
+
+
+def test_from_env_reads_the_slack_runtime_settings():
+    settings = Settings.from_env({
+        "API_SLACK_ENABLED": "true",
+        "API_SLACK_APP_ID": "A012ABCDE",
+        "API_SLACK_TEAM_IDS": "T012ABCDE",
+        "API_SLACK_ACK_BUDGET_SECONDS": "1.5",
+        "API_SLACK_MAX_BODY_BYTES": "32768",
+        "API_SLACK_RESPONDER_WORKERS": "3",
+        "API_SLACK_RESPONDER_CAPACITY": "9",
+    })
+    assert settings.slack_enabled is True
+    assert settings.slack_app_id == "A012ABCDE"
+    assert settings.slack_ack_budget_seconds == 1.5
+    assert settings.slack_max_body_bytes == 32_768
+    assert settings.slack_responder_workers == 3
+    assert settings.slack_responder_capacity == 9
+
+
+@pytest.mark.parametrize("name, value", [
+    ("slack_ack_budget_seconds", 0.49),
+    ("slack_ack_budget_seconds", 2.51),
+    ("slack_ack_budget_seconds", float("nan")),
+    ("slack_max_body_bytes", 1_023),
+    ("slack_max_body_bytes", 1_048_577),
+    ("slack_responder_workers", 0),
+    ("slack_responder_workers", 9),
+    ("slack_responder_capacity", 3),
+    ("slack_responder_capacity", 257),
+    ("slack_app_id", ""),
+    ("slack_app_id", "T012ABCDE"),
+    ("slack_app_id", "a012abcde"),
+    ("slack_app_id", "A012ABCDE\n"),
+])
+def test_a_slack_runtime_value_out_of_range_is_refused(name, value):
+    with pytest.raises(ValidationError):
+        Settings(**{name: value})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_capacity_below_the_workers_is_refused_even_when_disabled(enabled):
+    values = dict(SLACK_ON) if enabled else {}
+    with pytest.raises(ValidationError, match="slack_responder_capacity"):
+        Settings(**values, slack_responder_workers=5, slack_responder_capacity=4)
+
+
+def test_capacity_equal_to_the_workers_is_accepted():
+    Settings(slack_responder_workers=4, slack_responder_capacity=4)
+
+
+@pytest.mark.parametrize("missing", ["slack_app_id", "slack_team_ids"])
+def test_enabling_slack_needs_an_app_id_and_a_team(missing):
+    values = {k: v for k, v in SLACK_ON.items() if k != missing}
+    with pytest.raises(ValidationError, match=missing):
+        Settings(**values)
+
+
+def test_enabled_slack_starts_without_a_secret_or_a_link_file():
+    settings = Settings(**SLACK_ON)
+    assert settings.slack_signing_secret is None
+    assert settings.slack_links_path is None
+
+
+def test_a_cross_field_error_never_echoes_the_secret():
+    with pytest.raises(ValidationError) as error:
+        Settings(slack_enabled=True, slack_signing_secret="S3CRET-do-not-print")
+    assert "S3CRET" not in str(error.value)

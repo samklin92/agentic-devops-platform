@@ -5,7 +5,7 @@ chunked body without a Content-Length is stopped too.
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -18,22 +18,35 @@ def _error_body(code: str, message: str) -> bytes:
     return json.dumps({"error": {"code": code, "message": message}}).encode()
 
 
+def _route_path(scope: Scope) -> str:
+    """The path as routing sees it: root_path removed only if it leads the path."""
+    path: str = scope["path"]
+    root = scope.get("root_path", "")
+    if root and path.startswith(root + "/"):
+        return path[len(root):]
+    return path
+
+
 class BodyLimitMiddleware:
     def __init__(
         self,
         app: ASGIApp,
         max_bytes: int,
         reporter: Callable[[Scope, int, str], None] | None = None,
+        path_limits: Mapping[str, int] | None = None,
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.reporter = reporter
+        # Exact paths with an allowance of their own.
+        self.path_limits = dict(path_limits or {})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        max_bytes = self.path_limits.get(_route_path(scope), self.max_bytes)
         declared = dict(scope["headers"]).get(b"content-length")
         if declared is not None:
             try:
@@ -45,7 +58,7 @@ class BodyLimitMiddleware:
                 await self._reject(send, 400, "invalid_content_length",
                                    "Content-Length is not valid.")
                 return
-            if size > self.max_bytes:
+            if size > max_bytes:
                 self._report(scope, 413, "payload_too_large")
                 await self._reject(send, 413, "payload_too_large",
                                    "The request body is too large.")
@@ -59,7 +72,7 @@ class BodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes and not rejected:
+                if received > max_bytes and not rejected:
                     rejected = True
                     self._report(scope, 413, "payload_too_large")
                     await self._reject(send, 413, "payload_too_large",

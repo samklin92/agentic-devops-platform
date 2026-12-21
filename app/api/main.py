@@ -29,6 +29,7 @@ from app.api.routes_decisions import router as decisions_router
 from app.api.routes_incidents import router as incidents_router
 from app.api.runner import BoundedRunner
 from app.api.settings import Settings
+from app.api.slack.paths import INTERACTIONS_PATH
 from app.supervisor.investigators import Investigator
 
 logger = logging.getLogger("app.api")
@@ -94,7 +95,10 @@ def create_app(
     # The last middleware added is the outermost: every response, including the
     # ones the body limit produces itself, carries a request id.
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes,
-                       reporter=report_body_rejection)
+                       reporter=report_body_rejection,
+                       path_limits=(
+                           {INTERACTIONS_PATH: settings.slack_max_body_bytes}
+                           if settings.slack_enabled else None))
     app.add_middleware(RequestIdMiddleware)
     install_error_handlers(app)
     app.include_router(incidents_router)

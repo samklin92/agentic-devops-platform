@@ -9,9 +9,16 @@ import ipaddress
 import re
 from collections.abc import Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
-from app.api.slack.ids import TEAM_ID_PATTERN
+from app.api.slack.ids import APP_ID_PATTERN, TEAM_ID_PATTERN
 from app.api.slack.signing import MAX_SKEW_SECONDS
 
 ENV_PREFIX = "API_"
@@ -71,6 +78,17 @@ class Settings(BaseModel):
     # How old a signed request may be. Slack's own limit is 300 seconds, and a
     # larger value is refused, never clamped.
     slack_max_timestamp_skew_seconds: int = Field(default=300, ge=1, le=MAX_SKEW_SECONDS)
+    # Slack is off unless asked for.
+    slack_enabled: bool = False
+    # The Slack app whose interactions are accepted.
+    slack_app_id: str | None = None
+    # The time one interaction may take before Slack is answered.
+    slack_ack_budget_seconds: float = Field(default=2.0, ge=0.5, le=2.5)
+    # Body allowance for the interaction path only.
+    slack_max_body_bytes: int = Field(default=65_536, ge=1_024, le=1_048_576)
+    # The pool that posts replies to Slack. Capacity is running plus waiting.
+    slack_responder_workers: int = Field(default=2, ge=1, le=8)
+    slack_responder_capacity: int = Field(default=32, ge=4, le=256)
 
     @field_validator("environments", mode="before")
     @classmethod
@@ -158,6 +176,26 @@ class Settings(BaseModel):
         if len(set(value)) != len(value):
             raise ValueError("Slack team ids must be unique.")
         return value
+
+    @field_validator("slack_app_id")
+    @classmethod
+    def _check_slack_app(cls, value: str | None) -> str | None:
+        if value is not None and not APP_ID_PATTERN.fullmatch(value):
+            raise ValueError("A Slack app id looks like A012ABCDE.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_slack_combinations(self) -> "Settings":
+        # Messages name settings, never their values. A missing secret or
+        # link file is not an error here: the handler refuses requests.
+        if self.slack_responder_capacity < self.slack_responder_workers:
+            raise ValueError(
+                "slack_responder_capacity must be at least slack_responder_workers.")
+        if self.slack_enabled and self.slack_app_id is None:
+            raise ValueError("slack_enabled needs slack_app_id.")
+        if self.slack_enabled and not self.slack_team_ids:
+            raise ValueError("slack_enabled needs slack_team_ids.")
+        return self
 
     @property
     def capacity(self) -> int:
