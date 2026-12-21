@@ -8,7 +8,7 @@ share state.
 import asyncio
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -29,7 +29,10 @@ from app.api.routes_decisions import router as decisions_router
 from app.api.routes_incidents import router as incidents_router
 from app.api.runner import BoundedRunner
 from app.api.settings import Settings
+from app.api.slack.interactions import router as slack_router
+from app.api.slack.links import SlackLinks
 from app.api.slack.paths import INTERACTIONS_PATH
+from app.api.slack.runtime import build_slack_runtime
 from app.supervisor.investigators import Investigator
 
 logger = logging.getLogger("app.api")
@@ -43,6 +46,9 @@ def create_app(
     authenticator: Authenticator | None = None,
     limiters: Limiters | None = None,
     audit_sink: AuditSink | None = None,
+    slack_links: SlackLinks | None = None,
+    slack_clock: Callable[[], float] | None = None,
+    slack_monotonic: Callable[[], float] | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     investigators = validate_investigators(
@@ -103,6 +109,12 @@ def create_app(
     install_error_handlers(app)
     app.include_router(incidents_router)
     app.include_router(decisions_router)
+    # Without slack_enabled there is no runtime and no route (404).
+    app.state.slack = None
+    if settings.slack_enabled:
+        app.state.slack = build_slack_runtime(
+            settings, links=slack_links, clock=slack_clock, monotonic=slack_monotonic)
+        app.include_router(slack_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

@@ -17,7 +17,8 @@ Rules, each pinned by a test:
   the same request cannot both be told it is new.
 - Entries expire on a monotonic clock, `ttl` seconds after they were
   recorded. A duplicate neither refreshes nor extends an entry. The default
-  covers the whole signature window with a margin, so a request is never
+  is twice the signature window plus a margin, because a timestamp may be
+  that far ahead of or behind the server's clock, so a request is never
   accepted again merely because its entry expired while its timestamp was
   still valid.
 - It is bounded. With a fixed ttl and a monotonic clock, insertion order is
@@ -33,7 +34,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
-DEFAULT_TTL_SECONDS = 360.0
+DEFAULT_TTL_SECONDS = 660.0
 DEFAULT_MAX_ENTRIES = 10_000
 MARGIN_SECONDS = 60
 
@@ -45,7 +46,7 @@ def ttl_for_skew(skew_seconds: int) -> float:
     """How long to remember a request, given the signature window in use."""
     if type(skew_seconds) is not int or skew_seconds < 1:
         raise ValueError("skew_seconds must be an integer of at least 1.")
-    return float(skew_seconds + MARGIN_SECONDS)
+    return float(2 * skew_seconds + MARGIN_SECONDS)
 
 
 def digest_of(signature: str) -> str:

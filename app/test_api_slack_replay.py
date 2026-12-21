@@ -148,9 +148,9 @@ def test_expired_entries_are_purged_when_the_cache_is_used():
 
 
 def test_the_default_ttl_covers_the_whole_signature_window_with_a_margin():
-    assert DEFAULT_TTL_SECONDS >= MAX_SKEW_SECONDS + 60
-    assert ttl_for_skew(MAX_SKEW_SECONDS) == DEFAULT_TTL_SECONDS == 360.0
-    assert ttl_for_skew(1) == 61.0
+    assert DEFAULT_TTL_SECONDS >= 2 * MAX_SKEW_SECONDS + 60
+    assert ttl_for_skew(MAX_SKEW_SECONDS) == DEFAULT_TTL_SECONDS == 660.0
+    assert ttl_for_skew(1) == 62.0
     assert DEFAULT_MAX_ENTRIES == 10_000
 
 
