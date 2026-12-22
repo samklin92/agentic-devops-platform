@@ -99,7 +99,7 @@ def test_each_claim_fault_is_pinned_to_the_concurrency_clause_in_s317_s318_and_s
 
 def test_the_catalogue_has_two_distinct_claim_faults():
     patches = {name: FAULT[name].patches(FaultContext()) for name in CLAIM_FAULTS}
-    assert len(FAULTS) == 27
+    assert len(FAULTS) == 33
     assert FAULT["claim_not_recorded"].breaks != FAULT["decision_claim_bypassed"].breaks
     assert all(p[0].name == "transition" for p in patches.values())
     assert patches["decision_claim_bypassed"][0].value is not patches["claim_not_recorded"][0].value

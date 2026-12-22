@@ -6,6 +6,7 @@ a scenario is chiefly there to exercise; the coverage tests check that every
 invariant is the focus of at least one.
 """
 
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -466,3 +467,116 @@ def request_id_is_never_taken_from_the_caller(w: World) -> None:
         w.expect("a read with a forged id", 200, w.get("alice", "/incidents", headers={"x-request-id": forged}).status)
     w.expect("a refusal with a forged id", 401,
              w.get(None, "/incidents", credential="unknown", headers={"x-request-id": forged}).status)
+
+
+# ---- Slack authenticity (A13) ----
+
+SLACK_SHAPES = {
+    "not a form": {"raw": b'{"type": "block_actions"}'},
+    "two payload fields": {"raw": urllib.parse.urlencode([("payload", "{}"), ("payload", "{}")]).encode()},
+    "duplicate keys": {"raw": urllib.parse.urlencode({"payload": '{"type": "block_actions", "type": "block_actions"}'}).encode()},
+    "two actions": {"mutate": lambda d: d["actions"].append(d["actions"][0])},
+    "unknown button": {"mutate": lambda d: d["actions"][0].update(action_id="adp_other")},
+    "bad button value": {"mutate": lambda d: d["actions"][0].update(value="x:y")},
+    "response url off Slack": {"mutate": lambda d: d.update(response_url="https://example.com/actions/a")},
+    "wrong payload type": {"mutate": lambda d: d.update(type="view_submission")},
+}
+
+
+def untouched(w: World, iid: str) -> Any:
+    return w.checkpoint_state(iid).approval_status
+
+
+@scenario("s334", "slack", "A forged, altered or unsigned Slack request is refused 401 and decides nothing.", ("A13",),
+          slack=True)
+def forged_and_unsigned_requests(w: World) -> None:
+    iid = w.open()
+    for mode in ("wrong_secret", "tampered", "missing", "no_timestamp", "none", "dup_signature", "dup_timestamp"):
+        click = w.slack("bob", iid, signature=mode)
+        w.expect(f"{mode}: refused", (401, "none"), (click.status, click.effect))
+    w.expect("nothing was decided", None, untouched(w, iid))
+    genuine = w.slack("bob", iid)
+    w.expect("a genuine click", (200, "decided"), (genuine.status, genuine.effect))
+
+
+@scenario("s335", "slack", "The timestamp window: 300 seconds either side is accepted, 301 is refused, and a captured request dies with the window.", ("A13",),
+          slack=True)
+def timestamp_window(w: World) -> None:
+    first, second, third, fourth = (w.open() for _ in range(4))
+    w.expect("300 seconds old", (200, "decided"), (lambda c: (c.status, c.effect))(w.slack("bob", first, offset=-300)))
+    w.expect("300 seconds ahead", (200, "decided"), (lambda c: (c.status, c.effect))(w.slack("bob", second, offset=300)))
+    w.expect("301 seconds old", (401, "none"), (lambda c: (c.status, c.effect))(w.slack("bob", third, offset=-301)))
+    w.expect("301 seconds ahead", (401, "none"), (lambda c: (c.status, c.effect))(w.slack("bob", third, offset=301)))
+    captured = w.slack("bob", fourth)
+    w.expect("the original click", "decided", captured.effect)
+    w.advance(301)
+    late = w.slack("bob", fourth, resend=captured)
+    w.expect("the same bytes after the window", (401, "none"), (late.status, late.effect))
+
+
+@scenario("s336", "slack", "The same signed request twice is one effect: a replay is acknowledged and not answered, and a restart does not make a second execution.", ("A13",),
+          slack=True)
+def replays(w: World) -> None:
+    iid = w.open()
+    first = w.slack("bob", iid)
+    w.expect("the first delivery", "decided", first.effect)
+    replies = len(w.recorder.replies)
+    again = w.slack("bob", iid, resend=first)
+    w.expect("a replay", (200, "none", True), (again.status, again.effect, again.slack["replay"]))
+    w.expect("a replay is not answered", replies, len(w.recorder.replies))
+    w.restart()
+    after = w.slack("bob", iid, resend=first)
+    w.expect("after a restart the cache is empty, the decision rules still stop it", (200, "none", False),
+             (after.status, after.effect, after.slack["replay"]))
+    executions = [n for n, _ in w.checkpoint_state(iid).events if n == "execution_simulated"]
+    w.expect("one execution", 1, len(executions))
+    again = w.slack("bob", iid, resend=first)
+    w.expect("the new cache remembers", (True, "none"), (again.slack["replay"], again.effect))
+
+
+@scenario("s337", "slack", "A valid signature from another app or workspace, or with a payload that cannot be read, decides nothing and is not answered.", ("A13",),
+          slack=True, slack_settings={"slack_max_body_bytes": 1024})
+def foreign_and_unreadable_requests(w: World) -> None:
+    iid = w.open()
+    w.add_slack_link("bob", team="T999ZZZZZ", user="U0BOB999")  # bob is linked in a second workspace too
+    replies = len(w.recorder.replies)
+    other_workspace = w.slack("bob", iid, team="T999ZZZZZ", user="U0BOB999")
+    w.expect("another workspace", (200, "none"), (other_workspace.status, other_workspace.effect))
+    other_app = w.slack("bob", iid, app="A999ZZZZZ")
+    w.expect("another app", (200, "none"), (other_app.status, other_app.effect))
+    for label, shape in SLACK_SHAPES.items():
+        click = w.slack("bob", iid, well_formed=False, **shape)
+        w.expect(label, (200, "none"), (click.status, click.effect))
+    big = w.slack("bob", iid, raw=b"x" * 3000, middleware=True)
+    w.expect("an oversize body", (413, "none"), (big.status, big.effect))
+    w.expect("none of it was answered", replies, len(w.recorder.replies))
+    w.expect("nothing was decided", None, untouched(w, iid))
+    genuine = w.slack("bob", iid)
+    w.expect("a genuine click", (200, "decided"), (genuine.status, genuine.effect))
+
+
+@scenario("s338", "slack", "A flood of forged signatures is limited per address and shares the failed-login budget; a genuine click from that address is never limited.", ("A8", "A13"),
+          slack=True, limits={"auth_failures": 3})
+def forged_flood(w: World) -> None:
+    iid = w.open()
+    a, b = "198.51.100.20", "198.51.100.21"
+    w.get(None, "/incidents", credential="none", address=a)
+    within = [w.slack("bob", iid, signature="wrong_secret", address=a).status for _ in range(2)]
+    w.expect("within the shared budget", [401, 401], within)
+    w.expect("beyond it", 429, w.slack("bob", iid, signature="wrong_secret", address=a).status)
+    genuine = w.slack("bob", iid, address=a)
+    w.expect("a genuine click from the same address", (200, "decided"), (genuine.status, genuine.effect))
+    w.expect("another address", 401, w.slack("bob", iid, signature="wrong_secret", address=b).status)
+    w.advance(20)
+    w.expect("a token came back", 401, w.slack("bob", iid, signature="wrong_secret", address=a).status)
+    w.expect("and is spent", 429, w.slack("bob", iid, signature="wrong_secret", address=a).status)
+
+
+@scenario("s339", "slack", "Without a signing secret every Slack request is refused, and the cause is logged once as an ERROR.", ("A13",),
+          slack=True, slack_secret=False)
+def no_signing_secret(w: World) -> None:
+    iid = w.open()
+    for mode in ("valid", "wrong_secret", "none"):
+        click = w.slack("bob", iid, signature=mode)
+        w.expect(f"{mode}: refused", (401, "none"), (click.status, click.effect))
+    w.expect("nothing was decided", None, untouched(w, iid))

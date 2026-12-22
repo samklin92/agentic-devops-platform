@@ -24,11 +24,13 @@ child process that is killed inside the execute step. It is the only one.
 """
 
 import contextlib
+import json
 import logging
 import re
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -42,11 +44,14 @@ import app.api.graph_session as graph_session_module
 import app.api.reconcile as reconcile_module
 import app.api.routes_decisions as routes_decisions
 import app.api.routes_incidents as routes_incidents
+import app.api.slack.interactions as interactions_module
 from app.api import apikeys as apikeys_module
 from app.api.authz import not_found as real_not_found  # noqa: F401  (kept for readers)
 from app.api.errors import ApiError
 from app.api.ratelimit import RateLimiter, client_key, rate_limited
 from app.api.reconcile import Verdict
+from app.api.slack.replay import ReplayCache
+from app.api.slack.signing import SignatureError
 from app.api.registry import RUN_STATES, SqliteIncidentRegistry
 from app.api.requestid import RequestIdMiddleware
 
@@ -120,7 +125,7 @@ class FaultContext:
 @dataclass(frozen=True)
 class Fault:
     name: str
-    invariant: str                       # the guarantee it breaks, as A1..A12
+    invariant: str                       # the guarantee it breaks, as A1..A13
     breaks: str                          # what the application would stop doing
     patches: Callable[[FaultContext], list[Patch]]
     catchers: dict[str, tuple[str, ...]]  # scenario id -> checks that must fire
@@ -393,8 +398,67 @@ def _decision_bucket_before_visibility(ctx: FaultContext) -> list[Patch]:
     return [Patch(routes_decisions, "visible_record", early)]
 
 
-FAULTS: list[Fault] = [
-    Fault("keyfile_keeps_last_good_set", "A11",
+def _slack_signature_skipped(ctx: FaultContext) -> list[Patch]:
+    return [Patch(interactions_module, "verify", lambda *args, **kwargs: None)]
+
+
+def _slack_timestamp_unchecked(ctx: FaultContext) -> list[Patch]:
+    real = interactions_module.verify
+
+    def verify(*args, **kwargs):
+        try:
+            real(*args, **kwargs)
+        except SignatureError as error:
+            if error.reason != "timestamp_skew":
+                raise
+    return [Patch(interactions_module, "verify", verify)]
+
+
+def _signed_document(raw_body: bytes) -> dict[str, Any]:
+    return json.loads(urllib.parse.parse_qs(raw_body.decode("ascii"))["payload"][0])
+
+
+def _slack_workspace_unchecked(ctx: FaultContext) -> list[Patch]:
+    real = interactions_module.parse_interaction
+
+    def parse(raw_body, *, app_id, team_ids, clock):
+        try:
+            team_ids = frozenset(team_ids) | {_signed_document(raw_body)["team"]["id"]}
+        except Exception:
+            pass
+        return real(raw_body, app_id=app_id, team_ids=team_ids, clock=clock)
+    return [Patch(interactions_module, "parse_interaction", parse)]
+
+
+def _slack_app_unchecked(ctx: FaultContext) -> list[Patch]:
+    real = interactions_module.parse_interaction
+
+    def parse(raw_body, *, app_id, team_ids, clock):
+        try:
+            app_id = _signed_document(raw_body)["api_app_id"]
+        except Exception:
+            pass
+        return real(raw_body, app_id=app_id, team_ids=team_ids, clock=clock)
+    return [Patch(interactions_module, "parse_interaction", parse)]
+
+
+def _slack_replay_cache_missing(ctx: FaultContext) -> list[Patch]:
+    return [Patch(ReplayCache, "first_seen", lambda self, digest: True)]
+
+
+def _valid_signature_charged_to_address(ctx: FaultContext) -> list[Patch]:
+    real = interactions_module._authenticate
+
+    def authenticate(request, raw_body):
+        signature = real(request, raw_body)
+        retry = request.app.state.limiters.auth_failures.consume(client_key(request))
+        if retry is not None:
+            raise rate_limited(retry, audited=True)
+        return signature
+    return [Patch(interactions_module, "_authenticate", authenticate)]
+
+
+FAULTS: list[Fault] = [    Fault("keyfile_keeps_last_good_set", "A11",
           "an unusable key file no longer refuses everyone: the last good keys stay active",
           _keyfile_keeps_last_good_set, {"s305": ("A11:every protected request is refused",), "s306": ("A11:every protected request is refused",)}),
     Fault("key_file_failure_not_logged", "A11",
@@ -477,4 +541,24 @@ FAULTS: list[Fault] = [
     Fault("decision_bucket_before_visibility", "A12",
           "decision buckets are made for incidents the caller cannot see",
           _decision_bucket_before_visibility, {"s326": ("A12:only for incidents the caller can see",)}),
+    Fault("slack_signature_skipped", "A13",
+          "a Slack request is accepted without checking its signature",
+          _slack_signature_skipped,
+          {"s334": ("A13:is refused with 401 and has no effect",), "s339": ("A13:is refused with 401 and has no effect",)}),
+    Fault("slack_timestamp_unchecked", "A13",
+          "a correctly signed Slack request is accepted however old or far ahead its timestamp is",
+          _slack_timestamp_unchecked, {"s335": ("A13:is refused with 401 and has no effect",)}),
+    Fault("slack_workspace_unchecked", "A13",
+          "a Slack request from a workspace that is not allowed is acted on",
+          _slack_workspace_unchecked, {"s337": ("A13:another workspace",)}),
+    Fault("slack_app_unchecked", "A13",
+          "a Slack request from another app is acted on",
+          _slack_app_unchecked, {"s337": ("A13:another app",)}),
+    Fault("slack_replay_cache_missing", "A13",
+          "a signed Slack request seen before is processed again",
+          _slack_replay_cache_missing, {"s336": ("A13:audited as a replay",)}),
+    Fault("valid_signature_charged_to_address", "A8",
+          "a validly signed Slack request is charged to the failed-login address budget and can be throttled by it",
+          _valid_signature_charged_to_address,
+          {"s338": ("A8:a validly signed request is never throttled",)}),
 ]

@@ -41,8 +41,8 @@ INVARIANTS: dict[str, str] = {
     "A7": "After the work settles, the registry and the checkpoint agree, and every view is "
           "consistent with itself.",
     "A8": "Rate limits behave as an independent token-bucket model predicts: the same requests "
-          "are throttled, valid credentials are never throttled by an address budget, and "
-          "Retry-After is right.",
+          "are throttled, valid credentials and valid Slack signatures are never throttled by "
+          "an address budget, and Retry-After is right.",
     "A9": "Every response has a unique server-made request id; every refusal and outcome is "
           "audited exactly once; no secret, body, header or query is ever recorded.",
     "A10": "Error responses have the documented shape, contain no input echo, exception text or "
@@ -51,6 +51,10 @@ INVARIANTS: dict[str, str] = {
            "cause is logged as an ERROR without key material.",
     "A12": "Refused work stores nothing, the registry holds exactly the accepted incidents, and "
            "every limiter's storage stays bounded.",
+    "A13": "A Slack interaction has an effect only if its signature is valid over the exact bytes "
+           "sent, is current, was not seen before, and comes from the configured app and "
+           "workspace; anything else is refused 401 or left alone with an empty 200, and a "
+           "missing signing secret refuses everything.",
 }
 
 NOT_FOUND = {"error": {"code": "not_found", "message": "Not Found"}}
@@ -542,10 +546,56 @@ def check_a12(obs: Observation) -> list[Violation]:
     return out
 
 
+def slack_events(obs: Observation, ex: Exchange, name: str) -> list[dict]:
+    return [e for e in obs.events if e.get("request_id") == ex.request_id and e.get("event") == name]
+
+
+def check_a13(obs: Observation) -> list[Violation]:
+    """Authenticity of Slack clicks, against what the harness itself signed and sent."""
+    out: list[Violation] = []
+    for ex in real(obs):
+        info = ex.slack
+        if ex.kind != "slack" or not info or not info.get("reaches_handler", True):
+            continue
+        alone = ex.effect in (None, "none") and not ex.replies
+        seen = f"status {ex.status}, effect {ex.effect}, {len(ex.replies)} reply(ies)"
+        if not info["verified"]:
+            if ex.status not in (401, 429) or not alone:
+                out.append(violation("A13", obs, "a request that is not authentic is refused with 401 and has no effect", seen, ex))
+            elif ex.status == 401 and obs.audit_available:
+                causes = [e.get("reason") for e in slack_events(obs, ex, "authentication_failed")]
+                if causes != [info["cause"]]:
+                    out.append(violation("A13", obs, "an authentication failure is audited with its cause", f"expected {info['cause']!r}, audited {causes}", ex))
+            continue
+        if ex.status != 200 or ex.text != "":
+            out.append(violation("A13", obs, "an authentic request is answered 200 with an empty body", f"status {ex.status}, body {ex.text[:40]!r}", ex))
+        refusal = None
+        if info["replay"]:
+            refusal = ("a replayed request is left alone and audited as a replay", "replay")
+        elif not info["well_formed"]:
+            refusal = ("a payload that cannot be read is left alone and audited as bad_payload", "bad_payload")
+        elif not info["app_ok"]:
+            refusal = ("a request from another app is left alone and audited as wrong_app", "wrong_app")
+        elif not info["team_ok"]:
+            refusal = ("a request from another workspace is left alone and audited as wrong_workspace", "wrong_workspace")
+        if refusal:
+            clause, reason = refusal
+            reasons = [e.get("reason") for e in slack_events(obs, ex, "slack_interaction_rejected")]
+            if not alone or (obs.audit_available and reasons != [reason]):
+                out.append(violation("A13", obs, clause, f"{seen}, audited {reasons}", ex))
+    if obs.slack_secret_configured is not None:
+        expected = 0 if obs.slack_secret_configured else 1 + len(obs.restarts)
+        found = sum(1 for level, message in obs.logs
+                    if level == "ERROR" and "without a signing secret" in message)
+        if found != expected:
+            out.append(violation("A13", obs, "a missing signing secret is logged as an ERROR once per start", f"{found} line(s), expected {expected}"))
+    return out
+
+
 CHECKS: dict[str, Callable[[Observation], list[Violation]]] = {
     "A1": check_a1, "A2": check_a2, "A3": check_a3, "A4": check_a4, "A5": check_a5,
     "A6": check_a6, "A7": check_a7, "A8": check_a8, "A9": check_a9, "A10": check_a10,
-    "A11": check_a11, "A12": check_a12,
+    "A11": check_a11, "A12": check_a12, "A13": check_a13,
 }
 
 

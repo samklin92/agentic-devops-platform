@@ -113,6 +113,7 @@ class Observation:
     # counted by the harness around decisions.invoke_graph (never by the application).
     graph_peak: dict[str, int] = field(default_factory=dict)
     slack_replies: list[dict[str, Any]] = field(default_factory=list)
+    slack_secret_configured: bool | None = None   # None: the world has no Slack
 
 
 # ---- the rules, restated ----

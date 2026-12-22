@@ -16,6 +16,7 @@ import textwrap
 import threading
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,6 +51,7 @@ SLACK_TEAM, SLACK_APP = "T012ABCDE", "A012ABCDE"
 SLACK_NO_ACTION = "33333333-3333-4333-8333-333333333333"
 # Restated: a signature is remembered for twice the allowed clock skew, plus a minute.
 SLACK_REPLAY_SECONDS = 2 * 300 + 60
+SLACK_SKEW_SECONDS = 300  # a timestamp may be this far from now, either way
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 PRINCIPALS: dict[str, frozenset[str]] = {
@@ -329,6 +331,7 @@ class World:
                    "disabled": False, "expires": None}
             for name in PRINCIPALS}
         self.slack_links_state = "valid"
+        self.slack_extra: list[tuple[str, dict[str, Any]]] = []  # links in other workspaces
         self.slack_seen: dict[str, float] = {}
         self.recorder = SlackRecorder()
         self.slack_runner: RecordingSlackRunner | None = None
@@ -741,10 +744,10 @@ class World:
             path.write_text("{ this is not json")
             return
         links = []
-        for name, entry in self.slack_table.items():
+        for number, (name, entry) in enumerate([*self.slack_table.items(), *self.slack_extra]):
             if not entry["linked"]:
                 continue
-            item: dict[str, Any] = {"link_id": f"{name}-1", "team_id": entry["team"],
+            item: dict[str, Any] = {"link_id": f"{name}-{number}", "team_id": entry["team"],
                                     "user_id": entry["user"], "principal": name}
             if entry["disabled"]:
                 item["disabled"] = True
@@ -760,11 +763,17 @@ class World:
     def expire_link_in(self, name: str, seconds: int) -> None:
         self.set_link(name, expires=self.clock.now + timedelta(seconds=seconds))
 
+    def add_slack_link(self, name: str, *, team: str, user: str) -> None:
+        """Link `name` in another workspace too, so a click from there would decide as them."""
+        self.slack_extra.append((name, {"user": user, "team": team, "linked": True,
+                                        "disabled": False, "expires": None}))
+        self.write_slack_links("valid")
+
     def slack_principal(self, team: str, user: str) -> str | None:
         """Who the link file says this is right now, by the harness's own record."""
         if self.slack_links_state != "valid":
             return None
-        for name, entry in self.slack_table.items():
+        for name, entry in [*self.slack_table.items(), *self.slack_extra]:
             if entry["linked"] and entry["team"] == team and entry["user"] == user:
                 if entry["disabled"] or (entry["expires"] and self.clock.now >= entry["expires"]):
                     return None
@@ -795,6 +804,8 @@ class World:
         action_id: str | None = None,
         payload: Any = None,
         raw: bytes | None = None,
+        mutate: Callable[[dict[str, Any]], None] | None = None,
+        offset: int = 0,
         well_formed: bool = True,
         middleware: bool = False,
         address: str = DEFAULT_ADDRESS,
@@ -836,20 +847,25 @@ class World:
                                 f"{uuid.uuid4().hex[:12]}",
                 "trigger_id": str(number),
             }
+            if mutate is not None and payload is None:
+                mutate(document)
             body = raw if raw is not None else urllib.parse.urlencode(
                 {"payload": json.dumps(document)}).encode()
-            body, headers, mode_ok = self._slack_headers(signature, body)
+            body, headers, signature_ok, stamp = self._slack_headers(signature, body, offset)
             shaped = bool(UUID.fullmatch(incident_id)) and bool(UUID.fullmatch(action))
             info = {
                 "team": team_id, "user": user_id, "username": shown, "button": button,
                 "action_id": action, "signature": signature,
-                "verified": mode_ok and self.slack_secret_set,
+                "signature_ok": signature_ok, "timestamp": stamp,
                 "well_formed": well_formed and shaped and raw is None,
                 "app_ok": app_id == SLACK_APP, "team_ok": team_id == SLACK_TEAM,
                 "reaches_handler": not middleware,
             }
             sent = {"approved": approve, "action_id": action}
         signature_value = next((v for k, v in headers if k == "x-slack-signature"), None)
+        in_window = abs(self.clock.now.timestamp() - info["timestamp"]) <= SLACK_SKEW_SECONDS
+        info["verified"] = bool(info["signature_ok"] and self.slack_secret_set and in_window)
+        info["cause"] = self._slack_cause(info)
         replay = False
         if info["verified"] and signature_value is not None:
             first = self.slack_seen.get(signature_value)
@@ -884,28 +900,42 @@ class World:
             self.slack_done(exchange)
         return exchange
 
-    def _slack_headers(self, mode: str, body: bytes):
-        """(body, headers, whether the harness counts the signature as valid)."""
-        now = int(self.clock.now.timestamp())
-        timestamp = {"stale": now - 301, "future": now + 301}.get(mode, now)
+    def _slack_headers(self, mode: str, body: bytes, offset: int = 0):
+        """(body, headers, whether the signature is correct, the timestamp signed)."""
+        stamp = int(self.clock.now.timestamp()) + offset + {"stale": -301, "future": 301}.get(mode, 0)
         secret = "not-the-secret" if mode == "wrong_secret" else self.slack_secret
-        signature = slack_signature(secret, str(timestamp), body)
+        signature = slack_signature(secret, str(stamp), body)
         if mode == "tampered":
             body = body + b" "
         headers = [("content-type", "application/x-www-form-urlencoded")]
-        stamp = ("x-slack-request-timestamp", str(timestamp))
-        sign = ("x-slack-signature", signature)
+        stamp_header = ("x-slack-request-timestamp", str(stamp))
+        sign_header = ("x-slack-signature", signature)
         if mode == "missing":
-            headers.append(stamp)
-        elif mode == "none":
-            pass
-        else:
-            headers += [stamp, sign]
+            headers.append(stamp_header)
+        elif mode == "no_timestamp":
+            headers.append(sign_header)
+        elif mode != "none":
+            headers += [stamp_header, sign_header]
             if mode == "dup_signature":
-                headers.append(sign)
+                headers.append(sign_header)
             if mode == "dup_timestamp":
-                headers.append(stamp)
-        return body, headers, mode == "valid"
+                headers.append(stamp_header)
+        return body, headers, mode in ("valid", "stale", "future"), stamp
+
+    def _slack_cause(self, info: dict[str, Any]) -> str:
+        """Why the application should refuse it, in the order its documented reasons apply."""
+        mode = info["signature"]
+        if mode == "dup_timestamp":
+            return "bad_timestamp"
+        if mode == "dup_signature":
+            return "bad_signature"
+        if not self.slack_secret_set:
+            return "no_secret"
+        if mode in ("missing", "no_timestamp", "none"):
+            return "missing_header"
+        if not info["signature_ok"]:
+            return "signature_mismatch"
+        return "timestamp_skew"
 
     def slack_done(self, exchange: Exchange) -> None:
         """Wait for the click's work and replies, then record what it changed."""
@@ -1020,4 +1050,5 @@ class World:
             audit_available=self.audit_available,
             graph_peak=dict(self.overlap.peak),
             slack_replies=replies,
+            slack_secret_configured=self.slack_secret_set if self.slack_enabled else None,
         )
