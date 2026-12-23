@@ -44,12 +44,14 @@ import app.api.graph_session as graph_session_module
 import app.api.reconcile as reconcile_module
 import app.api.routes_decisions as routes_decisions
 import app.api.routes_incidents as routes_incidents
+import app.api.slack.approval as approval_module
 import app.api.slack.interactions as interactions_module
 from app.api import apikeys as apikeys_module
 from app.api.authz import not_found as real_not_found  # noqa: F401  (kept for readers)
 from app.api.errors import ApiError
 from app.api.ratelimit import RateLimiter, client_key, rate_limited
 from app.api.reconcile import Verdict
+from app.api.slack.links import LinkEntry, LinkResult, SlackLinks
 from app.api.slack.replay import ReplayCache
 from app.api.slack.signing import SignatureError
 from app.api.registry import RUN_STATES, SqliteIncidentRegistry
@@ -125,7 +127,7 @@ class FaultContext:
 @dataclass(frozen=True)
 class Fault:
     name: str
-    invariant: str                       # the guarantee it breaks, as A1..A13
+    invariant: str                       # the guarantee it breaks, as A1..A14
     breaks: str                          # what the application would stop doing
     patches: Callable[[FaultContext], list[Patch]]
     catchers: dict[str, tuple[str, ...]]  # scenario id -> checks that must fire
@@ -458,7 +460,54 @@ def _valid_signature_charged_to_address(ctx: FaultContext) -> list[Patch]:
     return [Patch(interactions_module, "_authenticate", authenticate)]
 
 
-FAULTS: list[Fault] = [    Fault("keyfile_keeps_last_good_set", "A11",
+def _slack_decider_from_name(ctx: FaultContext) -> list[Patch]:
+    real_parse = interactions_module.parse_interaction
+    real_resolve = SlackLinks.resolve
+    names: dict[tuple[str, str], str] = {}
+
+    def parse(raw_body, **kwargs):
+        found = real_parse(raw_body, **kwargs)
+        try:
+            names[(found.team_id, found.user_id)] = _signed_document(raw_body)["user"]["username"]
+        except Exception:
+            pass
+        return found
+
+    def resolve(self, team_id, user_id):
+        result = real_resolve(self, team_id, user_id)
+        name = names.get((team_id, user_id))
+        if result.status == "linked" and name:
+            return LinkResult("linked", name)  # the Slack name decides, not the link file
+        return result
+    return [Patch(interactions_module, "parse_interaction", parse),
+            Patch(SlackLinks, "resolve", resolve)]
+
+
+def _slack_link_expiry_ignored(ctx: FaultContext) -> list[Patch]:
+    return [Patch(LinkEntry, "active", lambda self, now: not self.disabled)]
+
+
+def _slack_role_unchecked(ctx: FaultContext) -> list[Patch]:
+    real = approval_module.routes_decisions
+
+    class Unchecked:
+        """The Slack handler's view of routes_decisions, with its authorization refusal swallowed."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        @staticmethod
+        def charge_and_authorize(request, principal, record):
+            try:
+                real.charge_and_authorize(request, principal, record)
+            except ApiError as error:
+                if error.status_code != 403:
+                    raise
+    return [Patch(approval_module, "routes_decisions", Unchecked())]
+
+
+FAULTS: list[Fault] = [
+    Fault("keyfile_keeps_last_good_set", "A11",
           "an unusable key file no longer refuses everyone: the last good keys stay active",
           _keyfile_keeps_last_good_set, {"s305": ("A11:every protected request is refused",), "s306": ("A11:every protected request is refused",)}),
     Fault("key_file_failure_not_logged", "A11",
@@ -561,4 +610,16 @@ FAULTS: list[Fault] = [    Fault("keyfile_keeps_last_good_set", "A11",
           "a validly signed Slack request is charged to the failed-login address budget and can be throttled by it",
           _valid_signature_charged_to_address,
           {"s338": ("A8:a validly signed request is never throttled",)}),
+    Fault("slack_decider_from_name", "A14",
+          "a Slack click decides as the person whose Slack name it carries, not as the principal the link names",
+          _slack_decider_from_name,
+          {"s340": ("A14:a click decides only as the principal its link names",)}),
+    Fault("slack_link_expiry_ignored", "A14",
+          "a Slack link that has expired still lets its person decide",
+          _slack_link_expiry_ignored,
+          {"s341": ("A14:an identity the link file or key file does not allow decides nothing",)}),
+    Fault("slack_role_unchecked", "A14",
+          "the Slack handler does not enforce who may decide: an operator, a four-eyes creator or anyone else involved can",
+          _slack_role_unchecked,
+          {"s342": ("A14:someone who may not decide the incident decides nothing",)}),
 ]

@@ -732,6 +732,10 @@ class World:
     def action_id(self, incident_id: str) -> str | None:
         return self.incidents[incident_id].action_id
 
+    def _known_action(self, incident_id: str) -> str | None:
+        incident = self.incidents.get(incident_id)
+        return incident.action_id if incident else None
+
     # ---- Slack ----
 
     def write_slack_links(self, state: str = "valid") -> None:
@@ -835,7 +839,7 @@ class World:
             team_id = team or SLACK_TEAM
             user_id = user or self.slack_table[who]["user"]
             app_id = app or SLACK_APP
-            action = action_id or self.action_id(incident_id) or SLACK_NO_ACTION
+            action = action_id or self._known_action(incident_id) or SLACK_NO_ACTION
             approve = button == "approve"
             shown = username or ("carol" if who != "carol" else "bob")
             document = payload if payload is not None else {

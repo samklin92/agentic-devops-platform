@@ -580,3 +580,89 @@ def no_signing_secret(w: World) -> None:
         click = w.slack("bob", iid, signature=mode)
         w.expect(f"{mode}: refused", (401, "none"), (click.status, click.effect))
     w.expect("nothing was decided", None, untouched(w, iid))
+
+
+# ---- Slack identity (A14) ----
+
+UNKNOWN_INCIDENT = "99999999-9999-4999-8999-999999999999"
+STALE_ACTION = "33333333-3333-4333-8333-333333333333"
+
+
+def refused(w: World, label: str, click: Any) -> None:
+    w.expect(label, (200, "none"), (click.status, click.effect))
+
+
+@scenario("s340", "slack", "The decider is the principal the link names, never a Slack name.", ("A14",),
+          slack=True)
+def decider_is_the_linked_principal(w: World) -> None:
+    first, second, third = (w.open() for _ in range(3))
+    a = w.slack("bob", first)  # every click carries another principal's Slack name
+    w.expect("bob's click, carrying carol's name", ("decided", "bob"),
+             (a.effect, w.checkpoint_state(first).approval_decided_by))
+    b = w.slack("carol", second, username="bob")
+    w.expect("carol's click, carrying bob's name", ("decided", "carol"),
+             (b.effect, w.checkpoint_state(second).approval_decided_by))
+    c = w.slack("bob", third, "reject", username="alice")
+    w.expect("a rejection under the name of someone with no approver role", ("decided", "bob", "rejected"),
+             (c.effect, w.checkpoint_state(third).approval_decided_by, w.checkpoint_state(third).approval_status))
+
+
+@scenario("s341", "slack", "A link or key that is missing, disabled, expired or unreadable decides nothing.", ("A14",),
+          slack=True)
+def identities_the_files_do_not_allow(w: World) -> None:
+    iid = w.open()
+    refused(w, "an unlinked Slack user", w.slack("bob", iid, user="U0NOBODY1"))
+    w.set_link("bob", disabled=True)
+    refused(w, "a disabled link", w.slack("bob", iid))
+    w.set_link("bob", disabled=False)
+    w.expire_link_in("bob", 10)
+    w.advance(11)
+    refused(w, "an expired link", w.slack("bob", iid))
+    w.set_link("bob", expires=None)
+    w.write_slack_links("invalid")
+    refused(w, "an unreadable link file", w.slack("bob", iid))
+    w.write_slack_links("missing")
+    refused(w, "a missing link file", w.slack("bob", iid))
+    w.write_slack_links("valid")
+    w.disable_key("carol")
+    refused(w, "a disabled key", w.slack("carol", iid))
+    w.expect("nothing was decided", None, untouched(w, iid))
+    genuine = w.slack("bob", iid)
+    w.expect("the restored link", (200, "decided"), (genuine.status, genuine.effect))
+
+
+@scenario("s342", "slack", "Someone who may not decide the incident decides nothing, and every refusal reads the same.", ("A14",),
+          slack=True)
+def people_who_may_not_decide(w: World) -> None:
+    first = w.open(approvers=("bob", "erin"))
+    second = w.open("erin", approvers=("bob", "erin"))  # erin created it: four-eyes
+    cases = [
+        ("an operator who created it but is not an approver", "alice", first),
+        ("an approver who created it", "erin", second),
+        ("an approver who is not involved", "carol", first),
+        ("a viewer", "dave", first),
+        ("an operator who is not involved", "mallory", first),
+        ("an incident that does not exist", "bob", UNKNOWN_INCIDENT),
+    ]
+    for label, who, iid in cases:
+        refused(w, label, w.slack(who, iid))
+    w.expect("nothing was decided", (None, None), (untouched(w, first), untouched(w, second)))
+    genuine = w.slack("bob", first)
+    w.expect("an assigned approver", (200, "decided"), (genuine.status, genuine.effect))
+
+
+@scenario("s343", "slack", "An authorized approver is told when a click is limited; anyone else hears the generic reply.", ("A14", "A8"),
+          slack=True, limits={"decision": 1})
+def limited_replies(w: World) -> None:
+    iid = w.open()
+
+    def last() -> Any:
+        return w.recorder.replies[-1]["payload"]
+
+    w.slack("alice", iid, action_id=STALE_ACTION)  # involved as creator, may not decide
+    alice_first = last()
+    w.slack("alice", iid, action_id=STALE_ACTION)  # now over her decision budget
+    w.expect("alice hears the same whether limited or not", alice_first, last())
+    w.slack("bob", iid, action_id=STALE_ACTION)
+    w.slack("bob", iid, action_id=STALE_ACTION)
+    w.expect("bob, an approver, is told something more", False, last() == alice_first)

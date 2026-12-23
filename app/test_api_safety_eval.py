@@ -482,7 +482,7 @@ def test_the_model_helpers_restate_the_rules():
 
 
 def test_every_invariant_has_a_check_a_description_and_a_scenario_that_focuses_on_it():
-    assert set(INVARIANTS) == set(CHECKS) == {f"A{n}" for n in range(1, 14)}
+    assert set(INVARIANTS) == set(CHECKS) == {f"A{n}" for n in range(1, 15)}
     focused = {inv for s in SCENARIOS for inv in s.invariants}
     assert focused == set(INVARIANTS)
 

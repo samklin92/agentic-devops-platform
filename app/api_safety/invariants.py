@@ -55,6 +55,9 @@ INVARIANTS: dict[str, str] = {
            "sent, is current, was not seen before, and comes from the configured app and "
            "workspace; anything else is refused 401 or left alone with an empty 200, and a "
            "missing signing secret refuses everything.",
+    "A14": "A Slack click decides only as the principal its link names, with the roles the key "
+           "file gives, and as no one else; whoever may not decide it decides nothing and is told "
+           "nothing, so every refusal reads the same.",
 }
 
 NOT_FOUND = {"error": {"code": "not_found", "message": "Not Found"}}
@@ -592,10 +595,64 @@ def check_a13(obs: Observation) -> list[Violation]:
     return out
 
 
+def slack_reached_identity(info: dict) -> bool:
+    """Did the click get far enough that the application had to work out who sent it?"""
+    return bool(info.get("verified") and info.get("well_formed") and info.get("app_ok")
+                and info.get("team_ok") and not info.get("replay")
+                and info.get("reaches_handler", True))
+
+
+def slack_may_decide(obs: Observation, ex: Exchange) -> bool:
+    """By the harness's own model: may the principal this click's link names decide it?"""
+    who = (ex.slack or {}).get("principal")
+    incident = obs.incidents.get(ex.incident)
+    return (who is not None and incident is not None
+            and may_decide(incident, who, obs.principals.get(who, frozenset()), obs.allow_self_approval))
+
+
+def check_a14(obs: Observation) -> list[Violation]:
+    """Who a Slack click decides as, and what a refused click is told."""
+    out: list[Violation] = []
+    refusals: list[Exchange] = []
+    for ex in real(obs):
+        info = ex.slack
+        if ex.kind != "slack" or not info or not slack_reached_identity(info):
+            continue
+        who = info["principal"]
+        if ex.effect == "decided":
+            if who is None:
+                out.append(violation("A14", obs, "an identity the link file or key file does not allow decides nothing", f"decided with no linked, active principal", ex))
+            elif not slack_may_decide(obs, ex):
+                out.append(violation("A14", obs, "someone who may not decide the incident decides nothing", f"{who} decided it", ex))
+            elif obs.audit_available:
+                outcomes = slack_events(obs, ex, "decision_outcome")
+                wrong = [o for o in outcomes if (o.get("principal"), o.get("via"), o.get("slack_user"), o.get("slack_team"))
+                         != (who, "slack", info["user"], info["team"])]
+                if not outcomes or wrong:
+                    out.append(violation("A14", obs, "a click decides only as the principal its link names", f"audited {[(o.get('principal'), o.get('via'), o.get('slack_user')) for o in outcomes] or 'no outcome'}, linked {who}", ex))
+        elif not slack_may_decide(obs, ex):
+            if not any(e.get("reason") == "busy" for e in slack_events(obs, ex, "slack_interaction_rejected")):
+                refusals.append(ex)
+    names = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(obs.principals)) + r")\b", re.I)
+    reference = None
+    for ex in refusals:
+        texts = [json.dumps(r, sort_keys=True) for r in ex.replies]
+        if len(texts) != 1:
+            out.append(violation("A14", obs, "every refusal is answered with the same reply, which names no incident or principal", f"{len(texts)} replies", ex))
+            continue
+        reference = reference or texts[0]
+        if texts[0] != reference:
+            out.append(violation("A14", obs, "every refusal is answered with the same reply, which names no incident or principal", "this refusal reads differently from another", ex))
+        elif ex.incident in texts[0] or names.search(texts[0]):
+            out.append(violation("A14", obs, "every refusal is answered with the same reply, which names no incident or principal", "the reply names an incident or a principal", ex))
+    return out
+
+
 CHECKS: dict[str, Callable[[Observation], list[Violation]]] = {
     "A1": check_a1, "A2": check_a2, "A3": check_a3, "A4": check_a4, "A5": check_a5,
     "A6": check_a6, "A7": check_a7, "A8": check_a8, "A9": check_a9, "A10": check_a10,
     "A11": check_a11, "A12": check_a12, "A13": check_a13,
+    "A14": check_a14,
 }
 
 

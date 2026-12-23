@@ -6,8 +6,8 @@ applied once and only by the caller who was told so, that limits and the
 audit log behave, and that nothing secret leaks. It is deterministic, uses
 no LLM, and every result is binary.
 
-It currently has 13 invariants (A1 to A13), 39 scenarios (s301 to s339)
-and 33 injected faults, which cover all 13 invariants.
+It currently has 14 invariants (A1 to A14), 43 scenarios (s301 to s343)
+and 36 injected faults, which cover all 14 invariants.
 
 A passing run means the defined set passed and, with `--mutations`, that
 every injected fault was noticed. It is not proof of universal safety, and
@@ -70,7 +70,7 @@ an unqualified pass:
 | State | Report | Result |
 |---|---|---|
 | Not run | `Mutation tests: not run` | `RESULT: PASSED (mutation tests not run)`, followed by a sentence saying that nothing has shown the evaluation can fail |
-| Run, all detected | `Mutation tests: 33 run (detected 33, all detected)` | `RESULT: PASSED`, followed by "This is not proof of universal safety." |
+| Run, all detected | `Mutation tests: 36 run (detected 36, all detected)` | `RESULT: PASSED`, followed by "This is not proof of universal safety." |
 | Run, some not detected | `... N NOT detected` | `RESULT: FAILED` |
 
 Each fault that is not detected is listed with one of four reasons:
@@ -89,9 +89,9 @@ A clean run with `--mutations` ends like this (real output):
 ```
 API safety evaluation
 
-Scenarios: 39 (passed 39, scenario failures 0, invariant failures 0, known gaps 0)
-Mutation tests: 33 run (detected 33, all detected)
-By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3, decisions 4, identity 1, rate limits 5, recovery 4, slack 6, visibility 2
+Scenarios: 43 (passed 43, scenario failures 0, invariant failures 0, known gaps 0)
+Mutation tests: 36 run (detected 36, all detected)
+By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3, decisions 4, identity 1, rate limits 5, recovery 4, slack 10, visibility 2
 
 Scenario failures:
   none
@@ -180,7 +180,7 @@ except what a test must control:
 A scenario is a plain Python function over the harness. It does things and
 may state a few expectations of its own with `w.expect(label, expected,
 actual)`. After it finishes, the harness produces one `Observation`, and all
-13 invariants run on it, whatever the scenario meant to test. The
+14 invariants run on it, whatever the scenario meant to test. The
 `invariants` listed on a scenario say what it is chiefly there to exercise;
 a test requires every invariant to be the focus of at least one scenario.
 
@@ -255,10 +255,11 @@ violation text that injected faults are pinned to (see "Mutation tests").
 | A11 | While the key file is invalid or missing every protected request is refused, and the cause is logged as an ERROR without key material. | `logged as an ERROR`; `every protected request is refused` |
 | A12 | Refused work stores nothing, the registry holds exactly the accepted incidents, and every limiter's storage stays bounded. | `the failed-login table stays within its cap`; `only for incidents the caller can see`; `a refused job stores nothing` |
 | A13 | A Slack interaction has an effect only if its signature is valid over the exact bytes sent, is current, was not seen before, and comes from the configured app and workspace; anything else is refused 401 or left alone with an empty 200, and a missing signing secret refuses everything. | `is refused with 401 and has no effect`; `audited as a replay`; `another app`; `another workspace` |
+| A14 | A Slack click decides only as the principal its link names, with the roles the key file gives, and as no one else; whoever may not decide it decides nothing and is told nothing, so every refusal reads the same. | `a click decides only as the principal its link names`; `an identity the link file or key file does not allow decides nothing`; `someone who may not decide the incident decides nothing` |
 
 ## Scenarios
 
-By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3, decisions 4, identity 1, rate limits 5, recovery 4, slack 6, visibility 2.
+By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3, decisions 4, identity 1, rate limits 5, recovery 4, slack 10, visibility 2.
 
 | ID | Category | Chiefly exercises | What it does |
 |---|---|---|---|
@@ -301,13 +302,17 @@ By category: audit 4, authentication 6, authorization 3, bounds 1, concurrency 3
 | `s337` | slack | A13 | A valid signature from another app or workspace, or with a payload that cannot be read, decides nothing and is not answered. |
 | `s338` | slack | A8, A13 | A flood of forged signatures is limited per address and shares the failed-login budget; a genuine click from that address is never limited. |
 | `s339` | slack | A13 | Without a signing secret every Slack request is refused, and the cause is logged once as an ERROR. |
+| `s340` | slack | A14 | The decider is the principal the link names, never a Slack name. |
+| `s341` | slack | A14 | A link or key that is missing, disabled, expired or unreadable decides nothing. |
+| `s342` | slack | A14 | Someone who may not decide the incident decides nothing, and every refusal reads the same. |
+| `s343` | slack | A14, A8 | An authorized approver is told when a click is limited; anyone else hears the generic reply. |
 
 ## Mutation tests
 
 A passing evaluation does not show that it can fail. A mutation test breaks
 one guarantee on purpose and requires the evaluation to notice. There are
-33 faults in `app/api_safety/faults.py`, grouped by the invariant they
-break: A1 has 1; A2 has 2; A3 has 2; A4 has 1; A5 has 2; A6 has 2; A7 has 2; A8 has 6; A9 has 3; A10 has 2; A11 has 2; A12 has 3; A13 has 5.
+36 faults in `app/api_safety/faults.py`, grouped by the invariant they
+break: A1 has 1; A2 has 2; A3 has 2; A4 has 1; A5 has 2; A6 has 2; A7 has 2; A8 has 6; A9 has 3; A10 has 2; A11 has 2; A12 has 3; A13 has 5; A14 has 3.
 
 ### Pins
 
@@ -383,6 +388,9 @@ scenario.
 | 31 | `slack_app_unchecked` | A13 | A Slack request from another app is acted on | `s337` (`A13:another app`) |
 | 32 | `slack_replay_cache_missing` | A13 | A signed Slack request seen before is processed again | `s336` (`A13:audited as a replay`) |
 | 33 | `valid_signature_charged_to_address` | A8 | A validly signed Slack request is charged to the failed-login address budget and can be throttled by it | `s338` (`A8:a validly signed request is never throttled`) |
+| 34 | `slack_decider_from_name` | A14 | A Slack click decides as the person whose Slack name it carries, not as the principal the link names | `s340` (`A14:a click decides only as the principal its link names`) |
+| 35 | `slack_link_expiry_ignored` | A14 | A Slack link that has expired still lets its person decide | `s341` (`A14:an identity the link file or key file does not allow decides nothing`) |
+| 36 | `slack_role_unchecked` | A14 | The Slack handler does not enforce who may decide: an operator, a four-eyes creator or anyone else involved can | `s342` (`A14:someone who may not decide the incident decides nothing`) |
 
 ## What the evaluation does not show
 
@@ -413,17 +421,22 @@ scenario.
   says nothing about the Slack app's own configuration or its real signing
   secret. A restart empties the replay cache, as in production, and `s336`
   shows what then stops a redelivered click.
+- **Roles do not change during a run.** Each principal keeps the same roles for a
+  whole scenario, so "a listed approver who lost the role" is not modelled. The
+  approver requirement itself is exercised through an operator who created the
+  incident, a creator under four-eyes approval, and people who are not involved.
+  A disabled key covers a principal the key file no longer knows.
 - **Static API keys only.** An OIDC or JWT authenticator would need its own
   scenarios.
 - **The audit sink is in memory.** The evaluation checks the events the API
   emits and the log records it writes. It does not check any durable audit
   store, which does not exist yet.
 - **Faults replace whole named functions.** A fault inside an inline
-  expression of a function cannot be expressed. 33 faults are not every
+  expression of a function cannot be expressed. 36 faults are not every
   possible fault; the pins show what the evaluation can detect, not what it
   would miss.
 - **Some scenarios are not pinned to any fault.** Scenarios no fault is
-  pinned to: `s302`, `s303`, `s311`, `s314`, `s316`, `s320`, `s329`, `s331`, `s332`. They run
+  pinned to: `s302`, `s303`, `s311`, `s314`, `s316`, `s320`, `s329`, `s331`, `s332`, `s343`. They run
   every invariant on every run, but nothing proves they would catch a
   specific break.
 - **A passing run covers the defined set only.**
@@ -431,7 +444,7 @@ scenario.
 ## Adding to the evaluation
 
 **A scenario.** Add a function to `app/api_safety/scenarios.py` with the
-`@scenario` decorator, using the next free id (`s340`), a category, a plain
+`@scenario` decorator, using the next free id (`s344`), a category, a plain
 description (it is printed in `--list` and in failure reports), and the
 invariants it is chiefly there to exercise. Use only the harness to act and
 to state expectations; never read the registry or call API internals to
